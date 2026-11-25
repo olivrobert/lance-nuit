@@ -21,7 +21,11 @@ Every agent step records its session in `step.session`. An `onFail` policy with
 `resumeSession: "<stepId>"` reopens the session recorded by that step, within the
 same run, when its provider supports it; otherwise the repair starts a fresh
 session, as defined in
-[`failures-retries-escalation.md`](failures-retries-escalation.md).
+[`failures-retries-escalation.md`](failures-retries-escalation.md). The session
+is reopened whatever its size: the backend owns its context window, compaction
+included. `resumeSizeThresholdKb` is an opt-in cap in KB above which the repair
+starts a fresh session instead; only `claude-code` reports a session size, so
+other providers never exceed it.
 
 Providers disagree on what a resume does to the parent conversation:
 `claude --resume` branches, while `opencode run -s <id>` appends in place. A

@@ -2095,3 +2095,44 @@ test("a composed pipeline runs where its parent runs: in the worktree when the p
 
   expect(childContext(parent, "P-01").worktree).toBe(true);
 });
+
+test("ctx.runId names the executing run, its own in a composed child, and is absent outside a run", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pipeline-compose-run-id-"));
+  try {
+    const record = (label: string) =>
+      `actionStep({ id: "${label}", name: "${label}", describe: "${label}", rerunOnResume: true, run: ctx => { appendFileSync(join(ctx.cwd, "run-ids.log"), "${label}:" + ctx.runId + "\\n"); } })`;
+    const childPath = writePipeline(
+      root,
+      "child",
+      `
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+export default ({ pipeline, actionStep }) => pipeline("child").add(${record("child")}).build();
+`,
+    );
+    const parentPath = writePipeline(
+      root,
+      "parent",
+      `
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+export default ({ pipeline, runPipeline, actionStep }) => pipeline("parent")
+  .add(${record("parent")}, runPipeline({ id: "child", name: "Child", pipeline: "./${childPath.slice(root.length + 1)}" }))
+  .build();
+`,
+    );
+
+    const { run } = await executeParent(parentPath, root, "P", join(root, "parent-run"), true);
+
+    expect(run.status).toBe("PASS");
+    const childRunId = run.steps[1]!.orchestration!.children[0]!.runId!;
+    expect(childRunId).not.toBe(run.runId);
+    expect(readFileSync(join(root, "run-ids.log"), "utf8").trim().split("\n")).toEqual([
+      `parent:${run.runId}`,
+      `child:${childRunId}`,
+    ]);
+    expect(buildPipelineContext({ cwd: root, agentBackendRegistry: REGISTRY }).runId).toBeUndefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

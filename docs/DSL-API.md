@@ -381,6 +381,10 @@ export interface PipelineContext {
     worktree?: boolean;
     /** Current batch when a feature pipeline runs a bounded sub-run. */
     lot?: PipelineLot;
+    /** Id of the run executing the step, the name of its `runs/<pipeline>/<runId>/`
+     *  directory. A composed sub-run carries its own id, not its parent's. Undefined
+     *  outside a run: pipeline loading, `--lint-config`, a context built by a test. */
+    runId?: string;
     /** Absolute path to runner.ts (process.argv[1]). */
     runnerBin: string;
     /** Directory containing runner.ts. */

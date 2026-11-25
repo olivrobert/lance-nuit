@@ -4,10 +4,11 @@
 // execution and verdict resolution), and the group of steps that run together
 // (`parallel-group.ts`). The loop keeps only global step order.
 
+import { basename } from "node:path";
 import { extractErrors } from "../report-extraction.js";
 import { executeStep, runWithAgent } from "../runners.js";
 import type { PipelineContext } from "../../shared/language/context.js";
-import { ignoredSourcesByStep, readmittedOnResume, rerunsOnResume } from "../../definition/index.js";
+import { deriveContext, ignoredSourcesByStep, readmittedOnResume, rerunsOnResume } from "../../definition/index.js";
 import type { RunStepView, RunView } from "../../run/index.js";
 import type { RunOutput } from "../run-output.js";
 import { type AbortScope, createAbortScope } from "../abort.js";
@@ -130,8 +131,9 @@ export async function executeRunSteps(
   run: RunView,
   opts: ExecuteRunStepsOptions,
   deps: StepLoopDeps,
-  baseCtx: PipelineContext,
+  runCtx: PipelineContext,
 ): Promise<RunOutcome> {
+  const baseCtx = deriveContext(runCtx, { runId: run.runId ?? basename(run.run_dir) });
   const abort = opts.abort ?? createAbortScope();
   const unregisterActiveRun = abort.registerActiveRun(run);
   try {

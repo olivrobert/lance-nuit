@@ -74,12 +74,12 @@ export interface FixRun {
   fixBackend: AgentBackend;
   backendOptions: unknown;
   fixPrompt: NonNullable<RunStepView["def"]["on_failure"]>["fix_prompt"];
-  sizeThresholdKb: number;
+  /** Session size above which the repair starts fresh. Absent: no size cap, the
+   * backend manages its own context window. */
+  sizeThresholdKb?: number;
   output: RunOutput;
   abort: AbortScope;
 }
-
-const RESUME_THRESHOLD_KB_DEFAULT = 1000;
 
 /** Prepare repair session state without running a pass. */
 export function prepareFixRun(input: FixRunInput): FixRun {
@@ -102,7 +102,7 @@ export function prepareFixRun(input: FixRunInput): FixRun {
     fixBackend: registry.resolve(fixSpec),
     backendOptions: choice.options,
     fixPrompt: failure.fix_prompt!,
-    sizeThresholdKb: failure.resume_size_threshold_kb ?? RESUME_THRESHOLD_KB_DEFAULT,
+    sizeThresholdKb: failure.resume_size_threshold_kb,
     output: input.runOutput,
     abort: input.abort,
   };
@@ -193,7 +193,7 @@ export function selectResumedSession(
   run: RunView,
   fixSpec: { id: string },
   fixBackend: ReturnType<AgentBackendRegistry["resolve"]>,
-  sizeThresholdKb: number,
+  sizeThresholdKb: number | undefined,
   resumeSession: string | undefined,
   attemptLabel: string,
   output: RunOutput,
@@ -214,23 +214,25 @@ export function selectResumedSession(
   }
   const backendCanResume = fixBackend.capabilities.resume && resumedSession.resumable;
   // A backend without session-size lookup cannot be measured; treat it as 1KB so
-  // resume remains allowed under any configured threshold.
+  // resume remains allowed under any configured threshold. A size lookup that
+  // answers 0 found no session to resume.
   const sizeKb = fixBackend.sessionSizeKb?.(resumedSession) ?? 1;
-  if (backendCanResume && sizeKb > 0 && sizeKb <= sizeThresholdKb) {
+  const tooLarge = sizeThresholdKb !== undefined && sizeKb > sizeThresholdKb;
+  if (backendCanResume && sizeKb > 0 && !tooLarge) {
+    const size = sizeThresholdKb === undefined ? `${sizeKb}KB` : `${sizeKb}KB ≤ ${sizeThresholdKb}KB`;
     output.emit({
       type: "runner.message",
       level: "info",
-      message: `  → Resume session of "${resumeSession}" ${resumedSession.id} (${sizeKb}KB ≤ ${sizeThresholdKb}KB) — fix ${attemptLabel}`,
+      message: `  → Resume session of "${resumeSession}" ${resumedSession.id} (${size}) — fix ${attemptLabel}`,
     });
     return { useResume: true, resumedSession };
   }
   output.emit({
     type: "runner.message",
     level: "warn",
-    message:
-      sizeKb > sizeThresholdKb
-        ? `  Session of "${resumeSession}" too large (${sizeKb}KB > ${sizeThresholdKb}KB) — starting a fresh session`
-        : `  Session of "${resumeSession}" ${resumedSession.id} not found — starting a fresh session`,
+    message: tooLarge
+      ? `  Session of "${resumeSession}" too large (${sizeKb}KB > ${sizeThresholdKb}KB) — starting a fresh session`
+      : `  Session of "${resumeSession}" ${resumedSession.id} not found — starting a fresh session`,
   });
   return { useResume: false, resumedSession };
 }

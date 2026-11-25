@@ -387,6 +387,20 @@ test("resumed fix: validates the contract", async () => {
   expect(calls.fix[0].budget.resumeSession?.id).toBe("coder-1");
 });
 
+test("resumed fix: without resume_size_threshold_kb, a session of any size is resumed", async () => {
+  const step = makeStep({ resume_session: RESUMED, fix_prompt: "fix", max_retries: 1 });
+  const run = makeRun(step);
+  resumeTarget(run, { provider: "claude", id: "coder-1", resumable: true });
+  const { deps, calls } = fakes({ fix: [{ ok: true }], retry: [{ ok: true }], sizeKb: 50_000 });
+  await runPolicy(run, step, "make test", "out", baseCtx, { cumulative: 0 }, "r0", {
+    resumeSession: RESUMED,
+    deps,
+    output: NULL_RUN_OUTPUT,
+    abort: createAbortScope(),
+  });
+  expect(calls.fix[0].budget.resumeSession?.id).toBe("coder-1");
+});
+
 test("resumed fix: validates the contract", async () => {
   const step = makeStep(
     { resume_session: RESUMED, fix_prompt: "fix", max_retries: 1 },

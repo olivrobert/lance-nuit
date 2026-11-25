@@ -41,6 +41,11 @@ interface FixPolicyBase {
    *  resumed session's provider. */
   fixBackend?: string;
   escalate?: Escalate;
+  /** With `resumeSession`: size, in KB, above which the resumed session is left
+   *  behind and the repair starts a fresh one. Opt-in: absent, a session is
+   *  resumed whatever its size, since the backend owns its context window,
+   *  compaction included. Only backends that report a session size (`claude-code`)
+   *  can exceed it. */
   resumeSizeThresholdKb?: number;
   /** `true`: when the `errorExtractor` returns no actionable error, fail the step
    *  immediately instead of repairing it — no repair pass, no retry consumed. Use it
