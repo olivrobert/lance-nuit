@@ -156,6 +156,7 @@ const MODULES = [
   { name: "work-item-store", path: "src/work-items/store", entry: "index.ts" },
   { name: "run-stats", path: "src/run/stats", entry: "index.ts" },
   { name: "run-record", path: "src/run/record", entry: "index.ts" },
+  { name: "run-db", path: "src/run/db", entry: "index.ts" },
 ];
 
 const CONTEXT_MATCHERS = CONTEXTS.map((context) => ({ context, regex: new RegExp(context.path) }));

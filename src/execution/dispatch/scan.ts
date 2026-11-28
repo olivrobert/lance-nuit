@@ -10,17 +10,19 @@
 // The loop itself lives in loop.ts; this file contains scan-specific behavior only.
 //
 // A scan is the only strategy that leaves a durable record
-// (`execution/dispatch/file-scan-store.ts`). Its writer lives in the `ScanSession`
+// (`execution/dispatch/file-scan-store.ts`, mirrored to SQLite via
+// `SqliteScanStore`). Its writer lives in the `ScanSession`
 // that `open` creates for each scan and the loop hands to every hook; the loop
 // stays agnostic of what the session holds.
 
-import { runSupervisedCommand } from "../../shared/process/process-runner.js";
-import { errorMessage } from "../../shared/lib/errors.js";
-import { log } from "../../shared/runtime/logging.js";
-import { FileScanStore } from "./file-scan-store.js";
-import { DispatchAbort } from "./abort.js";
 import type { Pipeline } from "../../definition/index.js";
+import { type ScanRecord, type ScanStore, SqliteScanStore } from "../../run/index.js";
+import { errorMessage } from "../../shared/lib/errors.js";
+import { runSupervisedCommand } from "../../shared/process/process-runner.js";
+import { log } from "../../shared/runtime/logging.js";
+import { DispatchAbort } from "./abort.js";
 import type { DispatchEnv, DispatchOutcome, DispatchStrategy } from "./dispatch-strategy.js";
+import { FileScanStore } from "./file-scan-store.js";
 import { ScanRecordWriter } from "./scan-record-writer.js";
 
 /** Resolve the scan ticket limit. `--limit` takes precedence over the work-item
@@ -66,8 +68,61 @@ export function openScanSession(env: DispatchEnv): ScanSession {
   return sessionFor(env, source, scan);
 }
 
+/** Fan-out store used by default scans while JSON scan files (`night-vm`) and
+ *  SQLite coexist. Each target is isolated so a mirror failure never blocks
+ *  the primary file store and a file failure never prevents the mirror write. */
+class CompositeScanStore implements ScanStore {
+  private mirrorWarned = false;
+
+  constructor(
+    private readonly primary: ScanStore,
+    private readonly mirror: ScanStore,
+  ) {}
+
+  write(record: ScanRecord): void {
+    let primaryError: unknown;
+    let primaryFailed = false;
+    try {
+      this.primary.write(record);
+    } catch (error) {
+      // Defer rethrowing until the mirror has had a chance to write so one
+      // store failing never prevents the other from persisting the transition.
+      primaryError = error;
+      primaryFailed = true;
+    }
+    try {
+      this.mirror.write(record);
+    } catch (error) {
+      // Best-effort mirror: SQLite telemetry must not block the primary JSON
+      // scan record or abort the scan; report the failure once per session.
+      if (!this.mirrorWarned) {
+        this.mirrorWarned = true;
+        log(`⚠ SQLite scan record mirror failed (the scan itself is unaffected): ${errorMessage(error).trim()}`);
+      }
+    }
+    if (primaryFailed) throw primaryError;
+  }
+}
+
+/** Build the default dual store (JSON file + SQLite mirror). If initializing
+ *  the SQLite mirror fails, fall back to the file store alone so the scan
+ *  still opens and writes its primary record. */
+function defaultScanStore(projRoot: string): ScanStore {
+  const primary = new FileScanStore({ projRoot });
+  let mirror: ScanStore | null = null;
+  try {
+    mirror = new SqliteScanStore({ projRoot });
+  } catch (error) {
+    // Best-effort mirror: failing to open SQLite must not prevent a scan from
+    // starting or writing its JSON record.
+    log(`⚠ SQLite scan store could not be initialized (falling back to JSON record): ${errorMessage(error).trim()}`);
+  }
+  return mirror ? new CompositeScanStore(primary, mirror) : primary;
+}
+
 /** The file store lands in the project's `pipeline-history/`, the same cross-run
- *  directory as `runs.jsonl`; tests inject their own store through `env.scanStore`. */
+ *  directory as `runs.jsonl`, mirrored into SQLite; tests inject their own store
+ *  through `env.scanStore`. */
 function sessionFor(env: DispatchEnv, source: ScanSource, scan: NonNullable<ScanSource["scan"]>): ScanSession {
   // The queue is declared alongside the source step that materializes tickets.
   // env.def was loaded once during boot; do not load it again here.
@@ -75,7 +130,7 @@ function sessionFor(env: DispatchEnv, source: ScanSource, scan: NonNullable<Scan
   // Resolved before discovery: the limit is a pure function of the CLI flag and
   // the source, and the record must carry it even if the tracker never answers.
   const limit = resolveScanLimit(env.limit, scan.limit);
-  const store = env.scanStore ?? new FileScanStore({ projRoot: env.ctx.cwd });
+  const store = env.scanStore ?? defaultScanStore(env.ctx.cwd);
   const record = new ScanRecordWriter(store, {
     pipeline: env.def.name,
     provider: env.ctx.workItem.provider,
