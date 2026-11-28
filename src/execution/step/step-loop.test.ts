@@ -28,16 +28,17 @@ import * as stepLock from "../../work-items/store/step-lock.ts";
 import { commitPass, readInputs, readLock } from "../../work-items/store/step-lock.ts";
 import { runSpend } from "../../run/record/cost-accounting.ts";
 import { readRunEvents } from "../../run/record/run-journal.ts";
+import { saveRun } from "../../run/record/run-repository.ts";
 import { finalizeRun } from "../../run/record/run-transitions.ts";
 import { isPersistedRunResumable, pendingSteps } from "../../run/record/run-predicates.ts";
-import { readRunSnapshot } from "../../run/record/run-snapshot.ts";
 import { makeRunStep, type StepStateInput } from "../../run/record/run-step.ts";
 import { admitStep } from "./step-admission.ts";
 import { executeRunSteps, type StepLoopDeps } from "./step-loop.ts";
 import { loadOrCreateRun } from "./load-or-create-run.ts";
-import { resolveRunDir } from "../../run/record/stores/run-storage.ts";
+import { allocateRunDir } from "../../run/record/stores/run-storage.ts";
 import { resolveOutcome } from "./step-outcome.ts";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { readRunState } from "../../../tests/runs-db.ts";
 import { createDefaultAgentBackendRegistry } from "../../agents/default-registry.ts";
 import { createAbortScope } from "../abort.js";
 import { humanReview } from "../../definition/builtin-steps/lib/human-review.js";
@@ -45,9 +46,12 @@ import { createInternalWorkItemSourceStep, bashStep as dslBashStep, pipeline } f
 import { pendingRejection, readDecision, recordApproval, recordRejection } from "../../work-items/store/decisions.js";
 import { NULL_RUN_OUTPUT } from "../run-output.js";
 
+/** A run recorded as the runner opens it, so the loop can journal against it. */
 function makeRun(steps: RunStep[], maxCost?: number): Run {
   const dir = mkdtempSync(join(tmpdir(), "steploop-"));
-  return { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: dir, max_cost_usd: maxCost, steps };
+  const run: Run = { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: dir, max_cost_usd: maxCost, steps };
+  saveRun(run);
+  return run;
 }
 
 function bashStep(id: string, command: string, def: Partial<PipelineStep> = {}, state: StepStateInput = {}): RunStep {
@@ -193,7 +197,7 @@ test("executeRunSteps: an unpriced attempt recorded in the totals stops the next
   expect(events[0]).toMatchObject({ stepId: "next", cumulativeUsd: 1, maxCostUsd: 5, remainingSteps: 1 });
   expect(readRunEvents(run.run_dir).filter((event) => event.type === "run.budget.exceeded")).toHaveLength(0);
   finalizeRun(run, outcome);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.outcome?.stopKind).toBe("cost-unaccounted");
+  expect(readRunState(run.run_dir)?.outcome?.stopKind).toBe("cost-unaccounted");
 });
 
 test("executeRunSteps: a transport failure before the first usage event does not deny the step its retries", async () => {
@@ -764,7 +768,7 @@ test("resume: a failed step its when now skips is persisted skipped without its 
 
   await executeRunSteps(run, { resuming: true }, deps, buildPipelineContext({}));
 
-  const persisted = readRunSnapshot(join(run.run_dir, "state.json"))!.steps.find((s) => s.id === "plan")!;
+  const persisted = readRunState(run.run_dir)!.steps.find((s) => s.id === "plan")!;
   expect(persisted.status).toBe("skipped");
   expect(persisted.errors).toBeUndefined();
   expect(persisted.fail_kind).toBeUndefined();
@@ -789,7 +793,7 @@ test("input stop: validates the contract", async () => {
   expect(run.stopped_reason).toBeTruthy();
   // A clean stop preserves the work left to do, so the run stays resumable.
   expect(steps[1]!.status).toBe("pending");
-  expect(isPersistedRunResumable(readRunSnapshot(join(run.run_dir, "state.json")))).toBe(true);
+  expect(isPersistedRunResumable(readRunState(run.run_dir))).toBe(true);
 });
 
 test("input TS skip: validates the contract", async () => {
@@ -893,7 +897,7 @@ test("step-loop: validates the integration contract", async () => {
   expect(steps[1]!.status).toBe("pending");
   expect(calls.ids).toEqual(["a"]);
   // The already-paid step must not be replayed on the next invocation.
-  expect(isPersistedRunResumable(readRunSnapshot(join(run.run_dir, "state.json")))).toBe(true);
+  expect(isPersistedRunResumable(readRunState(run.run_dir))).toBe(true);
 });
 
 test("step-loop: a live guard kill is a durable budget stop, not a replayable failure", async () => {
@@ -913,7 +917,7 @@ test("step-loop: a live guard kill is a durable budget stop, not a replayable fa
   expect(out.budgetExceeded).toBe(true);
   expect(calls.ids).toEqual(["a"]);
   // The stop survives the snapshot: the ledger alone ($0.30 < $1) would not.
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.budget_exceeded).toBe(true);
+  expect(readRunState(run.run_dir)?.budget_exceeded).toBe(true);
 
   // …and it survives as a VALUE, in the journal and on the outcome. Without them
   // the only machine-readable trace of the kill is a step whose `failKind` reads
@@ -930,7 +934,7 @@ test("step-loop: a live guard kill is a durable budget stop, not a replayable fa
     remainingSteps: 1,
   });
   finalizeRun(run, out);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.outcome?.stopKind).toBe("budget-exceeded");
+  expect(readRunState(run.run_dir)?.outcome?.stopKind).toBe("budget-exceeded");
   const finished = readRunEvents(run.run_dir).filter((event) => event.type === "run.finished");
   expect(finished).toHaveLength(1);
   const finishedOutcome = (finished[0] as { outcome?: { stopKind?: string; reason?: string } }).outcome;
@@ -979,7 +983,7 @@ test("step-loop: a non-blocking step killed by the live guard stays failed and r
   expect(steps[0]!.errors).toContain("budget exceeded");
   expect(steps[1]!.status).toBe("pending");
   finalizeRun(run, out);
-  const snapshot = readRunSnapshot(join(run.run_dir, "state.json"));
+  const snapshot = readRunState(run.run_dir);
   expect(snapshot?.status).not.toBe("PASS");
   expect(snapshot?.outcome?.stopKind).toBe("budget-exceeded");
   expect(isPersistedRunResumable(snapshot)).toBe(true);
@@ -1019,7 +1023,7 @@ test("step-loop: a non-blocking step killed for unpriceable usage stays failed a
   expect(steps[0]!.status).toBe("failed");
   expect(steps[1]!.status).toBe("pending");
   finalizeRun(run, out);
-  const snapshot = readRunSnapshot(join(run.run_dir, "state.json"));
+  const snapshot = readRunState(run.run_dir);
   expect(snapshot?.outcome?.stopKind).toBe("cost-unaccounted");
   expect(isPersistedRunResumable(snapshot)).toBe(true);
 
@@ -1866,7 +1870,7 @@ test("step-loop: an agent step timeout kills the process tree, closes the attemp
 
   // 3. The next step was never launched and the persisted run can be resumed.
   expect(next.status).toBe("pending");
-  const snapshot = readRunSnapshot(join(run.run_dir, "state.json"));
+  const snapshot = readRunState(run.run_dir);
   expect(isPersistedRunResumable(snapshot)).toBe(true);
   expect(pendingSteps(snapshot).map((step) => step.id)).toEqual(["implement", "after"]);
   // The closed attempt and its uncertain spend survive in the snapshot: the next
@@ -1879,7 +1883,7 @@ test("step-loop: an agent step timeout kills the process tree, closes the attemp
 
   // 4. The verdict names the timeout and keeps the run resumable.
   finalizeRun(run, outcome);
-  const finalized = readRunSnapshot(join(run.run_dir, "state.json"));
+  const finalized = readRunState(run.run_dir);
   expect(finalized?.status).toBe("FAIL");
   expect(String(finalized?.outcome?.reason)).toContain("timeout");
   expect(finalized?.outcome?.resumable).toBe(true);
@@ -1946,7 +1950,7 @@ test("executeRunSteps: the persisted authorization feeds the ledger and the latc
   // Authorized is not accounted: the latch is still written, so the report and
   // every later reader keep treating the total as a lower bound.
   expect(run.cost_unaccounted).toBe(true);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.cost_unaccounted).toBe(true);
+  expect(readRunState(run.run_dir)?.cost_unaccounted).toBe(true);
 });
 
 test("executeRunSteps: a retry withheld for unaccounted spend is journaled once and named on the outcome", async () => {
@@ -1982,7 +1986,7 @@ test("executeRunSteps: a retry withheld for unaccounted spend is journaled once 
   // price is unknown. This one says the run stopped over it.
   expect(readRunEvents(run.run_dir).filter((event) => event.type === "step.cost.unaccounted")).toHaveLength(1);
   finalizeRun(run, outcome);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.outcome?.stopKind).toBe("cost-unaccounted");
+  expect(readRunState(run.run_dir)?.outcome?.stopKind).toBe("cost-unaccounted");
   expect(next.status).toBe("pending");
 });
 
@@ -2004,7 +2008,7 @@ test("executeRunSteps: a plain technical failure claims no cost stop", async () 
   expect(events).not.toContain("run.budget.exceeded");
   expect(events).not.toContain("run.cost.unaccounted");
   finalizeRun(run, outcome);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.outcome?.stopKind).toBeUndefined();
+  expect(readRunState(run.run_dir)?.outcome?.stopKind).toBeUndefined();
 });
 
 test("executeRunSteps: an abort requested on one scope leaves a run under another scope untouched", async () => {
@@ -2408,7 +2412,7 @@ test("reconcile: --skip sets a step aside whatever its status, journals why, and
       { stepId: "context", reason: "operator selection" },
       { stepId: "quality", reason: "operator selection" },
     ]);
-    const persisted = readRunSnapshot(join(run.run_dir, "state.json"))!;
+    const persisted = readRunState(run.run_dir)!;
     expect(persisted.steps.some((step) => "excluded" in step)).toBe(false);
   } finally {
     rmSync(run.run_dir, { recursive: true, force: true });
@@ -2661,7 +2665,7 @@ test("the resume selectors apply to a step added to the definition after the sna
     return path;
   };
   try {
-    const dir = resolveRunDir("p", "T-new", undefined, true, ctx);
+    const dir = allocateRunDir("p", "T-new", ctx);
     // A distinct file per revision: the loader imports the module, and an import
     // is cached for the process.
     await loadOrCreateRun({

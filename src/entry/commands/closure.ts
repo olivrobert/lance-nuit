@@ -2,7 +2,7 @@
 // failed or stopped run should stop waiting on anybody.
 //
 // Like approval-only, these commands take neither the lock nor the git guard:
-// they write one file beside the snapshot and never touch the snapshot itself.
+// they write the closure columns of the run's row and never touch the snapshot itself.
 // A run that moves afterwards invalidates the closure on its own (run/record/closure.ts).
 
 import { buildPipelineContext } from "../../definition/index.js";

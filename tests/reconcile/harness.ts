@@ -3,18 +3,12 @@
 // run selection, selectors, resume and verdicts included.
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { cachedProjectRoot, readLatestRunRow, readRunEventRows, withRunsDb } from "../../src/run/db/index.js";
+import type { PersistedRun } from "../../src/run/persisted.js";
+import { readRunJson, readRunRowOf, seedRun, suiteRunsDbPath } from "../runs-db.ts";
 
 const runnerEntry = resolve(import.meta.dir, "../../src/runner.ts");
 const fakeWorkItems = resolve(import.meta.dir, "../../src/work-items/providers/fake.ts");
@@ -61,7 +55,8 @@ const scratchRoots = new Map<string, string>();
  * settings out of `git status` (the runner's clean tree guard) and the fixture
  * commit. It names an empty `excludesFile` because, without one, git still reads
  * `$XDG_CONFIG_HOME/git/ignore` (or `~/.config/git/ignore`). `LANCENUIT_ACTOR` is
- * dropped for the same reason as in `tests/isolate-actor.ts`.
+ * dropped for the same reason as in `tests/isolate-actor.ts`. The runner writes
+ * to the suite's runs database, which the readers below query.
  */
 function isolatedEnv(cwd: string): NodeJS.ProcessEnv {
   const root = scratchRoots.get(cwd);
@@ -71,6 +66,7 @@ function isolatedEnv(cwd: string): NodeJS.ProcessEnv {
     PIPELINE_HOME: join(root, "kit-home"),
     GIT_CONFIG_GLOBAL: join(root, "gitconfig"),
     GIT_CONFIG_NOSYSTEM: "1",
+    LANCENUIT_DB: suiteRunsDbPath(),
   };
   delete env.LANCENUIT_ACTOR;
   return env;
@@ -256,23 +252,22 @@ export function trace(cwd: string): string[] {
   return readFileSync(path, "utf8").split("\n").filter(Boolean);
 }
 
-function latestLink(cwd: string, ticket: string): string {
-  return join(workItemDir(cwd, ticket), "runs", PIPELINE, "latest");
+/** Id of the run `latest` selects, or `undefined` before any run. */
+function latestRunIdOrNone(cwd: string, ticket: string): string | undefined {
+  return withRunsDb({}, (db) => readLatestRunRow(db, cachedProjectRoot(cwd), PIPELINE, ticket))?.runId;
 }
 
-/** Id of the run `latest` points at. */
+/** Id of the run `latest` selects. */
 export function latestRunId(cwd: string, ticket: string = TICKET): string {
-  return readlinkSync(latestLink(cwd, ticket));
-}
-
-function latestRunDir(cwd: string, ticket: string): string {
-  return join(workItemDir(cwd, ticket), "runs", PIPELINE, latestRunId(cwd, ticket));
+  const runId = latestRunIdOrNone(cwd, ticket);
+  if (runId === undefined) throw new Error(`no latest ${PIPELINE} run for ${ticket}`);
+  return runId;
 }
 
 function journalLines(cwd: string, ticket: string): string[] {
-  const path = join(latestRunDir(cwd, ticket), "events.jsonl");
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const runId = latestRunIdOrNone(cwd, ticket);
+  if (runId === undefined) return [];
+  return withRunsDb({}, (db) => readRunEventRows(db, runId)).map((row) => row.payloadJson);
 }
 
 /** How far the trace and the journal of the `latest` run went, so a scenario
@@ -285,8 +280,9 @@ export interface Mark {
 
 export function mark(cwd: string, ticket: string = TICKET): Mark {
   const traceLength = trace(cwd).length;
-  if (!existsSync(latestLink(cwd, ticket))) return { traceLength, journalLength: 0 };
-  return { traceLength, runId: latestRunId(cwd, ticket), journalLength: journalLines(cwd, ticket).length };
+  const runId = latestRunIdOrNone(cwd, ticket);
+  if (runId === undefined) return { traceLength, journalLength: 0 };
+  return { traceLength, runId, journalLength: journalLines(cwd, ticket).length };
 }
 
 /** Ids of the steps whose action ran since `since`, in order. */
@@ -327,10 +323,24 @@ export interface RunSnapshot {
   [field: string]: unknown;
 }
 
-/** `state.json` of the `latest` run. */
+/** Stored snapshot of the `latest` run. */
 export function snapshot(cwd: string, ticket: string = TICKET): RunSnapshot {
-  const path = join(latestRunDir(cwd, ticket), "state.json");
-  return JSON.parse(readFileSync(path, "utf8")) as RunSnapshot;
+  return readRunJson(latestRunId(cwd, ticket)) as RunSnapshot;
+}
+
+/** Rewrites the stored snapshot of the `latest` run of `T-1` with `edit`. */
+export function rewriteSnapshot(cwd: string, edit: (state: RunSnapshot) => void): void {
+  const row = readRunRowOf(latestRunId(cwd));
+  if (!row) throw new Error("no stored latest run");
+  const state = JSON.parse(row.stateJson) as RunSnapshot;
+  edit(state);
+  seedRun(state as unknown as PersistedRun, {
+    cwd,
+    ...(row.logDir ? { logDir: row.logDir } : {}),
+    createLogDir: false,
+    latest: true,
+    rawState: JSON.stringify(state),
+  });
 }
 
 export function failAt(cwd: string, id: string): void {

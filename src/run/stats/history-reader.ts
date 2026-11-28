@@ -1,273 +1,248 @@
-// history-reader — cross-run reader over the central `pipeline-history/runs.jsonl`.
+// history-reader — the run history, read from the `runs` table of the global
+// runs database: one row per run, live or imported from the former
+// `pipeline-history/runs.jsonl` (`history_only`). `lancenuit stats` and the
+// dashboard's statistics page both list runs through this module, so they
+// cannot disagree on which runs exist or on what each one cost.
 //
-// The sink writes one logical line per run; nothing read the projection across
-// runs, so the questions the history was
-// built to answer ("what did this pipeline cost", "which phase keeps failing")
-// could not be asked. This module is that reader: filter, aggregate, render.
-//
-// Two invariants shape it:
-//  - A child run is emitted to the history too (pipeline-orchestration-child), and
-//    its usage is already folded into its parent's step control. Summing every line
-//    therefore counts the same spend twice, so aggregation keeps root runs only
-//    unless the caller asks for children explicitly.
-//  - A run's cost is the spend `history-runs.ts` read for it, from its snapshot or
-//    its line; nothing is priced here. An absent cost is reported as such rather
-//    than silently read as zero.
+// The amounts are the row's computed columns, written from `runSpend` and
+// `runUsage` at every save, or carried by the import for a run only the history
+// kept. Nothing is priced here: a run nothing priced stays unpriced.
 
-import { readFileSync } from "node:fs";
-import { historyFilePath } from "../../shared/env/kit-layout.js";
-import { isCompleted, type RunRead, type RunSpend } from "../record/index.js";
-import { HistoryEntrySchema } from "./history-schema.js";
-import type { RunStatsEntry } from "./run-stats-projector.js";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { cachedProjectRoot, resolveRunsDbPath, withRunsDb } from "../db/index.js";
+import type { PersistedRun, PersistedStepState, RunStatus } from "../persisted.js";
+import { readListedRun, type RunSpend, type RunsLocation } from "../record/index.js";
+import {
+  aggregateHistory,
+  filterHistory,
+  type HistoryAggregate,
+  type HistoryFilter,
+  type HistoryRun,
+  type ProfileUsage,
+} from "./history-aggregate.js";
 import { addTokens, type TokenCounts, zeroTokens } from "./stats-core.js";
 
-/** Entry as read back from disk: every field is suspect, including the ones the
- *  projector always writes, because a line may predate a schema addition. The
- *  type stays hand-written; `history-schema.ts` proves it agrees with the schema
- *  that guards `readHistory`. */
-export type HistoryEntry = Partial<RunStatsEntry> & { runId: string };
-
-/** One run of the history, as `readHistoryRuns` (`history-runs.ts`) read it. */
-export interface HistoryRun {
-  /** Its line in `runs.jsonl`, or, for a run not projected yet, one drawn from
-   *  its snapshot without token counts. Its cost fields are not read: `spend` is. */
-  entry: HistoryEntry;
-  /** What the run spent, from its snapshot when it still reads, else its line. */
-  spend: RunSpend;
-  /** The snapshot, when it still reads. */
-  read?: RunRead;
-  /** Top-level work-item folder holding the snapshot. */
-  folder?: string;
+export interface HistoryReadOptions {
+  /** Environment resolving the database (`LANCENUIT_DB`, `PIPELINE_HOME`). */
+  env?: NodeJS.ProcessEnv;
 }
 
-export interface HistoryFilter {
-  /** Keep a single pipeline (exact name). */
-  pipeline?: string;
-  /** Keep a single work item (exact id). */
-  ticket?: string;
-  /** Keep runs started at or after this epoch milliseconds. */
-  sinceMs?: number;
-  /** Keep only runs that did not pass. */
-  failuresOnly?: boolean;
-  /** Keep nested child runs, whose usage the parent already accounts for. */
-  includeChildren?: boolean;
+interface HistoryRow {
+  run_id: string;
+  project_root: string;
+  state_json: string;
+  history_only: number;
+  ticket: string | null;
+  pipeline: string;
+  parent_run_id: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  fail_phase: string | null;
+  log_dir: string | null;
+  branch: string | null;
+  commit_sha: string | null;
+  cost_usd: number | null;
+  cost_estimated: number;
+  cost_unknown: number;
+  duration_ms: number | null;
+  tokens_input: number | null;
+  tokens_output: number | null;
+  tokens_cache_read: number | null;
+  tokens_cache_write: number | null;
 }
 
-export interface ProfileTotals {
-  steps: number;
-  tokens: TokenCounts;
-  costUsd: number;
-}
+const HISTORY_COLUMNS = `run_id, project_root, state_json, history_only, ticket, pipeline, parent_run_id, status,
+  created_at, updated_at, fail_phase, log_dir, branch, commit_sha, cost_usd, cost_estimated, cost_unknown,
+  duration_ms, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write`;
 
-export interface PipelineTotals {
-  runs: number;
-  byStatus: Record<string, number>;
-  tokens: TokenCounts;
-  costUsd: number;
-  /** Runs that reported no amount; they are excluded from `costUsd`. */
-  costMissing: number;
-  /** Runs whose amount a rate table produced rather than the provider. */
-  costEstimated: number;
-  /** Runs counted in `costUsd` whose figure is a lower bound: an attempt spent
-   *  tokens no pricing table could price. */
-  costUnderCounted: number;
-  durationMs: number;
-  /** Runs with both timestamps, hence the divisor for an average duration. */
-  durationSamples: number;
-}
-
-export interface HistoryAggregate {
-  runs: number;
-  byStatus: Record<string, number>;
-  tokens: TokenCounts;
-  costUsd: number;
-  costMissing: number;
-  costEstimated: number;
-  costUnderCounted: number;
-  byPipeline: Record<string, PipelineTotals>;
-  byProfile: Record<string, ProfileTotals>;
-  byFailPhase: Record<string, number>;
-  /** Root runs skipped as children; reported so a surprising total is explainable. */
-  childrenSkipped: number;
-  firstStartedAt: string | null;
-  lastStartedAt: string | null;
-}
-
-/**
- * Read every usable line of the history, newest run first.
- *
- * Malformed lines are skipped rather than fatal: the sink deliberately preserves
- * lines it cannot parse, so a reader that threw on one would lose the whole file
- * over a single truncated write.
- */
-export function readHistory(projRoot: string = process.cwd()): HistoryEntry[] {
-  let raw: string;
-  try {
-    raw = readFileSync(historyFilePath(projRoot), "utf-8");
-  } catch {
-    // A missing history is the normal case before the first run completes.
-    return [];
-  }
-
-  const entries: HistoryEntry[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    // The schema replaces the hand-written guard; the policy is unchanged. A line
-    // whose shape contradicts it is skipped rather than raised, and
-    // `diagnoseHistoryEntry` carries the reason for a tool that wants to show it.
-    const result = HistoryEntrySchema.safeParse(parsed);
-    if (!result.success) continue;
-    entries.push(result.data);
-  }
-
-  return entries.sort((a, b) => startedMs(b) - startedMs(a));
-}
-
-/** Epoch milliseconds of a run's start; 0 when unknown, which sorts it last. */
-function startedMs(entry: HistoryEntry): number {
-  if (!entry.startedAt) return 0;
-  const parsed = Date.parse(entry.startedAt);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function durationMs(entry: HistoryEntry): number | null {
-  if (!entry.startedAt || !entry.endedAt) return null;
-  const started = Date.parse(entry.startedAt);
-  const ended = Date.parse(entry.endedAt);
-  if (!Number.isFinite(started) || !Number.isFinite(ended)) return null;
-  return Math.max(0, ended - started);
-}
-
-/** A line written before `parentRunId` existed carries no nesting information, so
- *  it is read as a root run — the shape the reader assumed before the field. */
-function isChild(entry: HistoryEntry): boolean {
-  return typeof entry.parentRunId === "string" && entry.parentRunId.length > 0;
-}
-
-export function filterHistory(runs: readonly HistoryRun[], filter: HistoryFilter = {}): HistoryRun[] {
-  return runs.filter(({ entry }) => {
-    if (!filter.includeChildren && isChild(entry)) return false;
-    if (filter.pipeline && entry.pipeline !== filter.pipeline) return false;
-    if (filter.ticket && entry.ticket !== filter.ticket) return false;
-    if (filter.failuresOnly && isCompleted(entry.status)) return false;
-    if (filter.sinceMs !== undefined) {
-      const started = startedMs(entry);
-      // A run with no usable timestamp cannot be placed in the window; excluding it
-      // keeps `--since` from quietly widening to undated lines.
-      if (started === 0 || started < filter.sinceMs) return false;
-    }
-    return true;
+/** Read the database without creating it: a database no run created yet holds
+ *  no history, and a reader must not leave an empty file behind. */
+function readRunsDb<T>(env: NodeJS.ProcessEnv | undefined, empty: T, read: (db: Database) => T): T {
+  const path = resolveRunsDbPath(env ? { env } : {});
+  if (!path || path === ":memory:" || !existsSync(path)) return empty;
+  return withRunsDb({ path, readonly: true }, (db) => {
+    const created = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").get();
+    return created ? read(db) : empty;
   });
 }
 
-function emptyPipelineTotals(): PipelineTotals {
+function selectRows(db: Database, roots: readonly string[], filter: HistoryFilter): HistoryRow[] {
+  const clauses = [`project_root IN (${roots.map(() => "?").join(", ")})`];
+  const params: SQLQueryBindings[] = [...roots];
+  if (filter.pipeline) {
+    clauses.push("pipeline = ?");
+    params.push(filter.pipeline);
+  }
+  if (filter.ticket) {
+    clauses.push("ticket = ?");
+    params.push(filter.ticket);
+  }
+  // An undated run (`created_at = ''`) cannot be placed in the window: the
+  // comparison excludes it rather than widening `--since` to it.
+  if (filter.sinceMs !== undefined) {
+    clauses.push("created_at >= ?");
+    params.push(new Date(filter.sinceMs).toISOString());
+  }
+  return db
+    .query<HistoryRow, SQLQueryBindings[]>(
+      `SELECT ${HISTORY_COLUMNS} FROM runs WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, run_id DESC`,
+    )
+    .all(...params);
+}
+
+/** The runner wrote the row's state through its store, which validated it: the
+ *  shape of a snapshot is enough here. A minimal state an import synthesized
+ *  may carry steps too. */
+function isSnapshot(value: unknown): value is PersistedRun {
+  return typeof value === "object" && value !== null && Array.isArray((value as { steps?: unknown }).steps);
+}
+
+function stateOf(json: string): PersistedRun | undefined {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return isSnapshot(parsed) ? parsed : undefined;
+  } catch {
+    // A row whose state cannot be parsed still counts through its columns.
+    return undefined;
+  }
+}
+
+function stepTokens(step: PersistedStepState): TokenCounts {
   return {
-    runs: 0,
-    byStatus: {},
-    tokens: zeroTokens(),
-    costUsd: 0,
-    costMissing: 0,
-    costEstimated: 0,
-    costUnderCounted: 0,
-    durationMs: 0,
-    durationSamples: 0,
+    in: step.usage?.input_tokens ?? 0,
+    out: step.usage?.output_tokens ?? 0,
+    cacheRead: step.usage?.cache_read_tokens ?? 0,
+    cacheWrite: step.usage?.cache_creation_tokens ?? 0,
+  };
+}
+
+/** What each profile spent, from the steps that ran on it. A review run on
+ *  another profile stays with its step: the snapshot does not record the
+ *  review's profile. */
+function profilesOf(state: PersistedRun | undefined): Record<string, ProfileUsage> {
+  const profiles: Record<string, ProfileUsage> = {};
+  for (const step of state?.steps ?? []) {
+    if (!step.profile || (!step.control && !step.usage)) continue;
+    const usage = profiles[step.profile] ?? { steps: 0, tokens: zeroTokens() };
+    profiles[step.profile] = usage;
+    usage.steps += 1;
+    addTokens(usage.tokens, stepTokens(step));
+    const cost = step.control?.total_cost_usd;
+    if (cost != null) usage.costUsd = (usage.costUsd ?? 0) + cost;
+  }
+  return profiles;
+}
+
+function totalsOf(row: HistoryRow): TokenCounts | null {
+  const counts = [row.tokens_input, row.tokens_output, row.tokens_cache_read, row.tokens_cache_write];
+  if (counts.every((count) => count === null)) return null;
+  return {
+    in: row.tokens_input ?? 0,
+    out: row.tokens_output ?? 0,
+    cacheRead: row.tokens_cache_read ?? 0,
+    cacheWrite: row.tokens_cache_write ?? 0,
+  };
+}
+
+function spendOf(row: HistoryRow): RunSpend {
+  return {
+    ...(row.cost_usd !== null ? { usd: row.cost_usd } : {}),
+    estimated: row.cost_estimated === 1,
+    lowerBound: row.cost_unknown === 1,
+  };
+}
+
+/** First segment of `logDir` under the project's work items, when it lies there. */
+function workItemFolder(location: RunsLocation, logDir: string | null): string | undefined {
+  if (!logDir) return undefined;
+  const path = relative(join(location.cwd, location.specPath), logDir);
+  if (path === "" || path.startsWith("..") || isAbsolute(path)) return undefined;
+  return path.split(sep)[0];
+}
+
+function historyRun(row: HistoryRow, location: RunsLocation): HistoryRun {
+  const state = stateOf(row.state_json);
+  const read =
+    state && row.history_only === 0
+      ? readListedRun({ state, ...(row.log_dir ? { runDir: row.log_dir, logDir: row.log_dir } : {}) }, location)
+      : undefined;
+  const status = read?.status ?? (row.status as RunStatus);
+  const folder = workItemFolder(location, row.log_dir);
+  return {
+    entry: {
+      runId: row.run_id,
+      pipeline: row.pipeline,
+      ticket: row.ticket,
+      parentRunId: row.parent_run_id || null,
+      status,
+      startedAt: row.created_at || null,
+      endedAt: status === "RUNNING" ? null : row.updated_at || null,
+      durationMs: row.duration_ms,
+      failPhase: row.fail_phase,
+      totals: totalsOf(row),
+      profiles: profilesOf(state),
+      branch: row.branch,
+      commit: row.commit_sha,
+    },
+    spend: spendOf(row),
+    location,
+    ...(read ? { read } : {}),
+    ...(folder ? { folder } : {}),
   };
 }
 
 /**
- * Roll a filtered set of runs up into per-pipeline, per-profile, and
- * per-failure-phase totals.
- *
- * `childrenSkipped` counts nested runs dropped from the input, so `stats` can say
- * why its total is lower than the raw line count.
+ * Every run of the given projects matching the column filters of `filter`
+ * (pipeline, work item, start window), child runs included, newest first. One
+ * query whatever the number of projects; each run carries the location it was
+ * found under. `filterHistory` applies the rest of the filter.
  */
-export function aggregateHistory(runs: readonly HistoryRun[], childrenSkipped = 0): HistoryAggregate {
-  const aggregate: HistoryAggregate = {
-    runs: 0,
-    byStatus: {},
-    tokens: zeroTokens(),
-    costUsd: 0,
-    costMissing: 0,
-    costEstimated: 0,
-    costUnderCounted: 0,
-    byPipeline: {},
-    byProfile: {},
-    byFailPhase: {},
-    childrenSkipped,
-    firstStartedAt: null,
-    lastStartedAt: null,
-  };
-
-  for (const { entry, spend } of runs) {
-    const pipeline = entry.pipeline || "(unknown)";
-    const status = entry.status || "UNKNOWN";
-    aggregate.byPipeline[pipeline] ??= emptyPipelineTotals();
-    const perPipeline = aggregate.byPipeline[pipeline];
-
-    aggregate.runs += 1;
-    aggregate.byStatus[status] = (aggregate.byStatus[status] ?? 0) + 1;
-    perPipeline.runs += 1;
-    perPipeline.byStatus[status] = (perPipeline.byStatus[status] ?? 0) + 1;
-
-    addTokens(aggregate.tokens, entry.totals);
-    addTokens(perPipeline.tokens, entry.totals);
-
-    const cost = spend.usd;
-    if (cost === undefined) {
-      aggregate.costMissing += 1;
-      perPipeline.costMissing += 1;
-    } else {
-      aggregate.costUsd += cost;
-      perPipeline.costUsd += cost;
-      // A figure the runner computed from a rate table (Codex, opencode without a
-      // provider cost, a killed Claude attempt) is an estimate, and a total mixing
-      // it with provider figures must say so.
-      if (spend.estimated) {
-        aggregate.costEstimated += 1;
-        perPipeline.costEstimated += 1;
-      }
-      // The runner's own figure can still be a lower bound: an attempt it could
-      // not price is in the tokens but not in the dollars.
-      if (spend.lowerBound) {
-        aggregate.costUnderCounted += 1;
-        perPipeline.costUnderCounted += 1;
-      }
-    }
-
-    const elapsed = durationMs(entry);
-    if (elapsed !== null) {
-      perPipeline.durationMs += elapsed;
-      perPipeline.durationSamples += 1;
-    }
-
-    for (const [role, usage] of Object.entries(entry.profiles ?? {})) {
-      aggregate.byProfile[role] ??= { steps: 0, tokens: zeroTokens(), costUsd: 0 };
-      const perProfile = aggregate.byProfile[role];
-      perProfile.steps += usage?.steps ?? 0;
-      addTokens(perProfile.tokens, usage?.tokens);
-      perProfile.costUsd += usage?.costUsd ?? 0;
-    }
-
-    if (!isCompleted(entry.status)) {
-      const phase = entry.failPhase || "(unknown)";
-      aggregate.byFailPhase[phase] = (aggregate.byFailPhase[phase] ?? 0) + 1;
-    }
-
-    if (entry.startedAt && startedMs(entry) !== 0) {
-      if (!aggregate.firstStartedAt || entry.startedAt < aggregate.firstStartedAt) {
-        aggregate.firstStartedAt = entry.startedAt;
-      }
-      if (!aggregate.lastStartedAt || entry.startedAt > aggregate.lastStartedAt) {
-        aggregate.lastStartedAt = entry.startedAt;
-      }
-    }
+export function readHistoryRuns(
+  locations: RunsLocation | readonly RunsLocation[],
+  filter: HistoryFilter = {},
+  options: HistoryReadOptions = {},
+): HistoryRun[] {
+  const byRoot = new Map<string, RunsLocation>();
+  for (const location of Array.isArray(locations) ? locations : [locations]) {
+    const root = cachedProjectRoot(location.cwd);
+    if (!byRoot.has(root)) byRoot.set(root, location);
   }
+  if (byRoot.size === 0) return [];
+  return readRunsDb(options.env, [], (db) =>
+    selectRows(db, [...byRoot.keys()], filter).map((row) =>
+      historyRun(row, byRoot.get(row.project_root) as RunsLocation),
+    ),
+  );
+}
 
-  return aggregate;
+/** The branch each run of the project finished on, by run id. */
+export function readRunBranches(cwd: string, options: HistoryReadOptions = {}): ReadonlyMap<string, string> {
+  const root = cachedProjectRoot(cwd);
+  return readRunsDb(options.env, new Map<string, string>(), (db) => {
+    const rows = db
+      .query<{ run_id: string; branch: string }, [string]>(
+        "SELECT run_id, branch FROM runs WHERE project_root = ? AND branch IS NOT NULL AND branch <> ''",
+      )
+      .all(root);
+    return new Map(rows.map((row) => [row.run_id, row.branch]));
+  });
+}
+
+/** Read, filter, and aggregate in one call; the reader's normal entry point. */
+export function summarizeHistory(
+  location: RunsLocation,
+  filter: HistoryFilter = {},
+  options: HistoryReadOptions = {},
+): { runs: HistoryRun[]; aggregate: HistoryAggregate } {
+  const all = readHistoryRuns(location, filter, options);
+  const runs = filterHistory(all, filter);
+  // Count the children the same filter would otherwise have kept, so the reported
+  // number explains this summary rather than the whole history.
+  const childrenSkipped = filter.includeChildren
+    ? 0
+    : filterHistory(all, { ...filter, includeChildren: true }).length - runs.length;
+  return { runs, aggregate: aggregateHistory(runs, childrenSkipped) };
 }

@@ -1,5 +1,5 @@
 //
-// Runtime schema of the persisted run snapshot (`state.json`).
+// Runtime schema of the persisted run snapshot (the `state_json` of a run row).
 //
 // The interfaces in `run/persisted.ts` stay the public, authoritative types:
 // that module ships in the installed DSL declarations. This module imports them

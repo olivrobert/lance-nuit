@@ -12,9 +12,10 @@
 
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { listRunRows, RUNS_DB_FILENAME, readRunEventRows, withRunsDb } from "../../src/run/db/index.js";
 
 const runnerEntry = resolve(import.meta.dir, "../../src/runner.ts");
 setDefaultTimeout(60_000);
@@ -65,23 +66,15 @@ function spawns(cwd: string): number {
 }
 
 /** The journal of the run of `pipeline`, as a post-mortem tool would read it:
- *  `events.jsonl` on disk, parsed, with nothing but the run directory known. The
- *  pipeline name is in the path, which is what keeps a composed child's journal
- *  out of its parent's. */
+ *  the raw events the runner stored in its runs database, with nothing but the
+ *  pipeline known. Selecting by pipeline keeps a composed child's journal out of
+ *  its parent's. */
 function journalEvents(cwd: string, pipeline: string): Array<Record<string, unknown>> {
-  const files = readdirSync(cwd, { recursive: true, encoding: "utf8" }).filter(
-    (entry) =>
-      entry.endsWith("events.jsonl") &&
-      entry.includes(`${pipeline}/`) &&
-      // The `latest` symlink points at the run directory the walk already
-      // visited; reading both would count every event twice.
-      !entry.includes("/latest/"),
-  );
-  expect(files).toHaveLength(1);
-  return readFileSync(join(cwd, files[0]!), "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  return withRunsDb({ path: join(cwd, "shared-kit", RUNS_DB_FILENAME), readonly: true }, (db) => {
+    const runs = listRunRows(db, { pipeline });
+    expect(runs).toHaveLength(1);
+    return readRunEventRows(db, runs[0]!.runId).map((row) => JSON.parse(row.payloadJson) as Record<string, unknown>);
+  });
 }
 
 function eventsOfType(cwd: string, pipeline: string, type: string): Array<Record<string, unknown>> {

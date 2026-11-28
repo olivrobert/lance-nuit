@@ -66,7 +66,10 @@ const contextRules = CONTEXTS.flatMap((context) => {
 });
 
 // One rule per module: from outside the module, only its entry may be imported.
-// Inside the module, files import each other freely.
+// Inside the module, files import each other freely. Test support code seeds
+// internals the way `*.test.ts` files (excluded below) already do.
+const TEST_SUPPORT = `^tests/|${TEST_DOUBLES}`;
+
 const moduleRules = MODULES.map((module) => {
   const inside = modulePathPattern(module);
 
@@ -74,7 +77,7 @@ const moduleRules = MODULES.map((module) => {
     name: moduleRuleName(module),
     severity: "error",
     comment: `${module.path}/ is entered through ${module.entry} only; its other files are internals.`,
-    from: { pathNot: inside },
+    from: { pathNot: `${inside}|${TEST_SUPPORT}` },
     to: { path: inside, pathNot: moduleEntryPattern(module) },
   };
 });

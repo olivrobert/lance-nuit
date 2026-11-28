@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runSnapshotFile, VERDICT_STATUSES } from "../../run/index.js";
 import { log } from "../../shared/runtime/logging.js";
 import type { LiveFeed } from "../../shared/runtime/live-feed.js";
 
@@ -9,26 +8,18 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
-/** A snapshot carrying one of these statuses was written by a runner that is done:
- *  the pane has shown everything there is to show. */
-const VERDICT_PATTERN = `"status"[[:space:]]*:[[:space:]]*"(${VERDICT_STATUSES.join("|")})"`;
-
 /**
  * Build the pane shell separately from the tmux spawn so the ergonomics contract
  * can be tested without a real tmux session.
  */
-export function buildWatcherCommand(live: string, state: string, formatterCommand: string, autoClose = false): string {
-  const pipeline = `tail -n +1 -F ${shellQuote(live)} | ${formatterCommand}`;
-  if (!autoClose) return `${pipeline}; read -p "Press Enter to close..."`;
+export function buildWatcherCommand(live: string, formatterCommand: string, autoClose = false): string {
+  const tail = `tail -n +1 -F ${shellQuote(live)}`;
+  if (!autoClose) return `${tail} | ${formatterCommand}; read -p "Press Enter to close..."`;
 
-  return [
-    // The pipeline runs in its own group so tail and the formatter can be stopped together.
-    // Format everything once the terminal snapshot has been written.
-    `setsid bash -c ${shellQuote(pipeline)} &`,
-    "watcher_pid=$!",
-    `while kill -0 "$watcher_pid" 2>/dev/null; do if grep -Eq ${shellQuote(VERDICT_PATTERN)} ${shellQuote(state)} 2>/dev/null; then kill -TERM -- "-$watcher_pid" 2>/dev/null || true; break; fi; sleep 0.25; done`,
-    'wait "$watcher_pid" 2>/dev/null || true',
-  ].join("\n");
+  // The formatter exits on the `runner.finished` marker, but tail would keep
+  // waiting: the pipeline runs in its own session so `kill 0` stops both.
+  const pipeline = `${tail} | { ${formatterCommand} --auto-close; kill -TERM 0; }`;
+  return `setsid bash -c ${shellQuote(pipeline)}`;
 }
 
 export function openWatcherPane(feed: LiveFeed, options: { autoClose?: boolean } = {}): string | undefined {
@@ -43,8 +34,7 @@ export function openWatcherPane(feed: LiveFeed, options: { autoClose?: boolean }
   // The runner's own interpreter runs the formatter: it already loads this
   // TypeScript module, so it needs no separate resolution.
   const formatterCommand = `${shellQuote(process.execPath)} ${shellQuote(formatter)}`;
-  const state = runSnapshotFile(dirname(live));
-  const cmd = buildWatcherCommand(live, state, formatterCommand, options.autoClose);
+  const cmd = buildWatcherCommand(live, formatterCommand, options.autoClose);
   const tmuxResult = spawnSync("tmux", ["split-window", "-h", "-d", "-P", `bash -c ${shellQuote(cmd)}`], {
     encoding: "utf-8",
   });

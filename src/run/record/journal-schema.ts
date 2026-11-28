@@ -1,5 +1,5 @@
 //
-// Runtime schema of the run journal (`events.jsonl`), the read side of the
+// Runtime schema of the run journal (the payloads of `run_events`), the read side of the
 // contract declared in `run/journal.ts`.
 //
 // Diagnostic policy at this boundary: no line is ever discarded for a schema
@@ -18,7 +18,7 @@
 //   the load-bearing fields decide validity — the ones a reader needs to act:
 //   `stepId` and a positive integer `attempt` on the attempt events,
 //   `parentNodeId` and `childRunId` on the composed-child events. This is what
-//   `history-schema.ts` already does for `pipeline-history/runs.jsonl`, for the
+//   `history-schema.ts` already does for the history lines `migrate-runs` imports, for the
 //   same reason: an event refused whole is an event absent from the projections,
 //   and the readers already cope with a missing field through their own
 //   fallbacks (`attemptKind`, `attemptStatus`, `attemptSession`).

@@ -8,7 +8,8 @@ import { errorMessage } from "../../shared/lib/errors.js";
 import type { RunView } from "../../run/index.js";
 import type { AbortScope } from "../../execution/index.js";
 import { log } from "../../shared/runtime/logging.js";
-import { emitRunStats, abortRun, hasVerdict } from "../../run/index.js";
+import { emitRunStats, abortRun, hasVerdict, applySignalBusyTimeout } from "../../run/index.js";
+import { markLiveFeedFinished } from "./feed.js";
 import { NO_STACK_STOP, type StackStop } from "./stack-stop.js";
 
 /**
@@ -73,12 +74,15 @@ export function installChildKillHandlers(
         if (uniqueRuns.length > 0) {
           // Persist run bookkeeping before stopping children. A second signal must
           // not write a second abort event or duplicate statistics.
+          // Ctrl+C must not hang behind another process writing the runs database.
+          applySignalBusyTimeout();
           try {
             for (const active of uniqueRuns) {
               // A run that already carries its verdict was finished before the
               // signal: an interruption has nothing left to record on it.
               if (hasVerdict(active.status)) continue;
               abortRun(active, sig);
+              if (active === run) markLiveFeedFinished(active.status);
               if (active === run) emitRunStats(active, { projRoot: process.cwd() });
             }
           } catch (error) {

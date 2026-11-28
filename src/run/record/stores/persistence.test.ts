@@ -1,21 +1,30 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Run } from "../run.ts";
+import { builtinRegistries } from "../../../../tests/builtin-registries.ts";
+import { forgetRun, readRunJson, readRunState, seedRun } from "../../../../tests/runs-db.ts";
 import { buildPipelineContext } from "../../../definition/pipeline/context.ts";
-import { makeRunStep } from "../run-step.ts";
-import { readRunEvents } from "../run-journal.ts";
-import { findStepLog, matchesStepSelector } from "../run-timeline.ts";
+import { loadOrCreateRun } from "../../../execution/step/load-or-create-run.ts";
+import type { PersistedRun } from "../../persisted.ts";
 import { allocateAttempt } from "../attempt-lifecycle.ts";
 import { runSpend } from "../cost-accounting.ts";
-import { loadOrCreateRun } from "../../../execution/step/load-or-create-run.ts";
-import { saveRun } from "../run-repository.ts";
-import { stepLogPath } from "../run-timeline.ts";
-import { abortRun, reportLiveCost, updateStep } from "../run-transitions.ts";
+import type { Run } from "../run.ts";
+import { readRunEvents } from "../run-journal.ts";
 import { isPersistedRunComplete, isPersistedRunResumable } from "../run-predicates.ts";
-import { readRunFile } from "./run-storage.ts";
-import { builtinRegistries } from "../../../../tests/builtin-registries.ts";
+import { saveRun } from "../run-repository.ts";
+import { readRunSnapshot as readRunFile } from "../run-snapshot.ts";
+import { makeRunStep } from "../run-step.ts";
+import { findStepLog, matchesStepSelector, stepLogPath } from "../run-timeline.ts";
+import { abortRun, reportLiveCost, updateStep } from "../run-transitions.ts";
+
+/** Store `state` as the snapshot of a run under `dir`, as an earlier invocation
+ *  left it, and return the run's directory (named after it). */
+function storeSnapshot(dir: string, state: Record<string, unknown>, rawState?: string): string {
+  const runId = String(state.runId);
+  forgetRun(runId);
+  return seedRun(state as unknown as PersistedRun, { cwd: dir, logDir: join(dir, runId), rawState }).logDir;
+}
 
 function isResumable(runFile: string): boolean {
   return isPersistedRunResumable(readRunFile(runFile));
@@ -194,14 +203,13 @@ test("maxCostPerWorkItemUsd: validates the contract", async () => {
 test("loadOrCreateRun: validates the contract", async () => {
   const dir = mkdtempSync(join(tmpdir(), "corrupt-load-"));
   const pipelinePath = writePipelineFixture(dir);
-  const runDir = join(dir, "run");
-  mkdirSync(runDir);
-  writeFileSync(join(runDir, "state.json"), '{"steps": [{"id"');
+  const damaged = '{"schemaVersion":2,"runId":"corrupt-load","steps":[{"id":1}]}';
+  const runDir = storeSnapshot(dir, { runId: "corrupt-load" }, damaged);
 
   await expect(
     loadOrCreateRun({ pipelinePath, runDir, context: buildPipelineContext(builtinRegistries()), worktree: false }),
-  ).rejects.toThrow(/invalid JSON/);
-  expect(readFileSync(join(runDir, "state.json"), "utf-8")).toBe('{"steps": [{"id"');
+  ).rejects.toThrow(/malformed run snapshot/);
+  expect(readRunJson(runDir)).toEqual(JSON.parse(damaged));
 });
 
 test("loadOrCreateRun: validates the contract", async () => {
@@ -233,22 +241,17 @@ test("loadOrCreateRun: validates the contract", async () => {
 test("AUDIT #1: validates the contract", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hydrate-loss-"));
   const pipelinePath = writePipelineFixture(dir); // pipeline "default", step bash "a"
-  const runDir = join(dir, "run");
-  mkdirSync(runDir);
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: "hydrate-loss",
-      name: "default",
-      pipeline: "default",
-      pipeline_path: pipelinePath,
-      status: "ABORTED",
-      aborted: true,
-      outcome: { phase: "a", reason: "SIGINT: run interrupted manually", logPath: null, resumable: false },
-      steps: [{ id: "a", status: "failed", retries: 1, errors: "boom: assertion failed" }],
-    }),
-  );
+  const runDir = storeSnapshot(dir, {
+    schemaVersion: 2,
+    runId: "hydrate-loss",
+    name: "default",
+    pipeline: "default",
+    pipeline_path: pipelinePath,
+    status: "ABORTED",
+    aborted: true,
+    outcome: { phase: "a", reason: "SIGINT: run interrupted manually", logPath: null, resumable: false },
+    steps: [{ id: "a", status: "failed", retries: 1, errors: "boom: assertion failed" }],
+  });
 
   // loadOrCreateRun hydrates and THEN persists (saveRun), a round trip that used
   // to lose errors before the hydrate fix.
@@ -267,7 +270,7 @@ test("AUDIT #1: validates the contract", async () => {
   expect(run.status).toBe("RUNNING");
   expect(run.outcome).toBeUndefined();
 
-  const reread = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const reread = readRunJson(runDir);
   expect(reread.steps[0].errors).toBe("boom: assertion failed");
   expect(reread.aborted).toBe(false);
 });
@@ -275,24 +278,19 @@ test("AUDIT #1: validates the contract", async () => {
 test("hydrate: an ABORTED run whose steps are all settled loads as live so it can be finalized", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hydrate-aborted-settled-"));
   const pipelinePath = writePipelineFixture(dir); // pipeline "default", step bash "a"
-  const runDir = join(dir, "run");
-  mkdirSync(runDir);
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: "aborted-settled",
-      name: "default",
-      pipeline: "default",
-      pipeline_path: pipelinePath,
-      // Ctrl+C after the last step snapshot but before finalizeRun: abortRun
-      // found no step running, so it stamped ABORTED over a fully settled run.
-      status: "ABORTED",
-      aborted: true,
-      outcome: { phase: null, reason: "SIGINT: run interrupted manually", logPath: null, resumable: true },
-      steps: [{ id: "a", status: "done", retries: 0 }],
-    }),
-  );
+  const runDir = storeSnapshot(dir, {
+    schemaVersion: 2,
+    runId: "aborted-settled",
+    name: "default",
+    pipeline: "default",
+    pipeline_path: pipelinePath,
+    // Ctrl+C after the last step snapshot but before finalizeRun: abortRun
+    // found no step running, so it stamped ABORTED over a fully settled run.
+    status: "ABORTED",
+    aborted: true,
+    outcome: { phase: null, reason: "SIGINT: run interrupted manually", logPath: null, resumable: true },
+    steps: [{ id: "a", status: "done", retries: 0 }],
+  });
 
   const { run } = await loadOrCreateRun({
     pipelinePath,
@@ -313,22 +311,17 @@ test("hydrate: an ABORTED run whose steps are all settled loads as live so it ca
 test("hydrate: an ABORTED settled run that opted out of resuming stays terminal", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hydrate-aborted-optout-"));
   const pipelinePath = writePipelineFixture(dir);
-  const runDir = join(dir, "run");
-  mkdirSync(runDir);
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: "aborted-optout",
-      name: "default",
-      pipeline: "default",
-      pipeline_path: pipelinePath,
-      status: "ABORTED",
-      aborted: true,
-      outcome: { phase: null, reason: "SIGINT: run interrupted manually", logPath: null, resumable: false },
-      steps: [{ id: "a", status: "done", retries: 0 }],
-    }),
-  );
+  const runDir = storeSnapshot(dir, {
+    schemaVersion: 2,
+    runId: "aborted-optout",
+    name: "default",
+    pipeline: "default",
+    pipeline_path: pipelinePath,
+    status: "ABORTED",
+    aborted: true,
+    outcome: { phase: null, reason: "SIGINT: run interrupted manually", logPath: null, resumable: false },
+    steps: [{ id: "a", status: "done", retries: 0 }],
+  });
 
   const { run } = await loadOrCreateRun({
     pipelinePath,
@@ -344,29 +337,24 @@ test("hydrate: an ABORTED settled run that opted out of resuming stays terminal"
 test("hydrate restores the persisted run totals as written", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hydrate-stats-"));
   const pipelinePath = writePipelineFixture(dir);
-  const runDir = join(dir, "run");
-  mkdirSync(runDir);
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: "hydrate-stats",
-      name: "default",
-      pipeline: "default",
-      pipeline_path: pipelinePath,
-      total_control: { duration_ms: 100, total_cost_usd: 0.4 },
-      total_usage: { output_tokens: 40 },
-      steps: [
-        {
-          id: "a",
-          status: "failed",
-          retries: 1,
-          control: { duration_ms: 100, total_cost_usd: 0.4 },
-          usage: { output_tokens: 40 },
-        },
-      ],
-    }),
-  );
+  const runDir = storeSnapshot(dir, {
+    schemaVersion: 2,
+    runId: "hydrate-stats",
+    name: "default",
+    pipeline: "default",
+    pipeline_path: pipelinePath,
+    total_control: { duration_ms: 100, total_cost_usd: 0.4 },
+    total_usage: { output_tokens: 40 },
+    steps: [
+      {
+        id: "a",
+        status: "failed",
+        retries: 1,
+        control: { duration_ms: 100, total_cost_usd: 0.4 },
+        usage: { output_tokens: 40 },
+      },
+    ],
+  });
 
   const { run } = await loadOrCreateRun({
     pipelinePath,
@@ -382,7 +370,7 @@ test("hydrate restores the persisted run totals as written", async () => {
   expect(run.total_usage).toEqual({ output_tokens: 40 });
   expect(runSpend(run).usd).toBe(0.4);
 
-  const reread = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const reread = readRunJson(runDir);
   expect(reread.steps[0].control).toEqual({ duration_ms: 100, total_cost_usd: 0.4 });
   expect(reread.total_control).toEqual({ duration_ms: 100, total_cost_usd: 0.4 });
 });
@@ -390,27 +378,22 @@ test("hydrate restores the persisted run totals as written", async () => {
 test("loadOrCreateRun refuses to erase a persisted step removed from the definition", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hydrate-definition-drift-"));
   const pipelinePath = writePipelineFixture(dir);
-  const runDir = join(dir, "run");
-  mkdirSync(runDir);
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: "definition-drift",
-      name: "default",
-      pipeline: "default",
-      status: "FAIL",
-      steps: [
-        { id: "a", status: "pending", retries: 0 },
-        { id: "removed-paid-step", status: "done", retries: 0, control: { duration_ms: 1, total_cost_usd: 2 } },
-      ],
-    }),
-  );
+  const runDir = storeSnapshot(dir, {
+    schemaVersion: 2,
+    runId: "definition-drift",
+    name: "default",
+    pipeline: "default",
+    status: "FAIL",
+    steps: [
+      { id: "a", status: "pending", retries: 0 },
+      { id: "removed-paid-step", status: "done", retries: 0, control: { duration_ms: 1, total_cost_usd: 2 } },
+    ],
+  });
 
   await expect(
     loadOrCreateRun({ pipelinePath, runDir, context: buildPipelineContext(builtinRegistries()), worktree: false }),
   ).rejects.toThrow("removed or renamed persisted step(s): removed-paid-step");
-  const unchanged = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8"));
+  const unchanged = readRunJson(runDir);
   expect(unchanged.steps).toHaveLength(2);
 });
 
@@ -428,7 +411,7 @@ test("the persisted attempts prevent log-number reuse", () => {
 
   expect(allocateAttempt(run, step).logPath).toContain("attempt-005");
   saveRun(run);
-  const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
+  const saved = readRunJson(dir);
   expect(saved.steps[0].attempts.map((entry: { attempt: number }) => entry.attempt)).toEqual([4, 5]);
 });
 
@@ -442,7 +425,7 @@ test("saveRun: validates the contract", () => {
     steps: [makeRunStep({ id: "a", name: "A", command: "x", runner: "bash" })],
   };
   saveRun(run);
-  const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf-8"));
+  const saved = readRunJson(dir);
   expect(saved.steps[0].id).toBe("a");
   expect(existsSync(join(dir, "p.json.tmp"))).toBe(false);
 });
@@ -481,7 +464,7 @@ test("abortRun: validates the contract", () => {
     "run.aborted",
   ]);
   // The aborted step is actionable again on the next invocation.
-  expect(isResumable(join(dir, "state.json"))).toBe(true);
+  expect(isPersistedRunResumable(readRunState(dir))).toBe(true);
 });
 
 test("abortRun: an agent attempt killed without a live estimate is flagged cost_unknown, not free", () => {
@@ -595,7 +578,7 @@ test("abortRun persists an interruption before a step starts running", () => {
   });
   expect(run.steps[1]!.status).toBe("pending");
   expect(readRunEvents(dir).map((event) => event.type)).toEqual(["run.aborted"]);
-  expect(JSON.parse(readFileSync(join(dir, "state.json"), "utf-8"))).toMatchObject({
+  expect(readRunJson(dir)).toMatchObject({
     status: "ABORTED",
     aborted: true,
     steps: [{ status: "done" }, { status: "pending" }, { status: "pending" }],
@@ -668,6 +651,6 @@ test("saveRun: validates the contract", () => {
   const dir = mkdtempSync(join(tmpdir(), "timeline-save-"));
   const run = makeRun(dir);
   saveRun(run);
-  expect(existsSync(join(dir, "state.json"))).toBe(true);
+  expect(readRunState(dir)).not.toBeNull();
   expect(existsSync(join(dir, "feat.timeline.md"))).toBe(false);
 });

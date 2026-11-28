@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import type { PipelineContext } from "../../shared/language/context.js";
+import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { buildPipelineContext } from "../../definition/pipeline/context.js";
+import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
+import { appendRunEventRows, openRunsDb } from "../db/index.js";
 import type { RunJournalEvent } from "../journal.js";
 import type { PersistedRun } from "../persisted.js";
 import type { RunEventStore, RunStateStore } from "../storage-ports.js";
-import { buildPipelineContext } from "../../definition/pipeline/context.js";
 import { appendRunEvent, readRunEvents, readRunJournal } from "./run-journal.js";
-import { FileRunEventStore } from "./stores/file-run-event-store.js";
-import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
-import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { SqliteRunStore } from "./stores/sqlite-run-store.js";
 
 class MemoryRunEventStore implements RunEventStore {
   readonly events = new Map<string, RunJournalEvent[]>();
@@ -32,10 +32,7 @@ class MemoryRunEventStore implements RunEventStore {
 class MemoryRunStateStore implements RunStateStore {
   snapshot: PersistedRun | null = null;
 
-  constructor(
-    private readonly runDir: string,
-    private readonly calls: string[],
-  ) {}
+  constructor(private readonly calls: string[]) {}
 
   load(_runId: string): PersistedRun | null {
     return this.snapshot;
@@ -48,24 +45,6 @@ class MemoryRunStateStore implements RunStateStore {
   save(run: PersistedRun): void {
     this.calls.push("snapshot");
     this.snapshot = run;
-  }
-
-  readAt(_runDir: string): PersistedRun | null {
-    return this.snapshot;
-  }
-
-  saveAt(run: PersistedRun, _runDir: string): void {
-    this.save(run);
-  }
-
-  resolveRunDir(
-    _pipeline: string,
-    _ticket?: string,
-    _explicitRunDir?: string,
-    _fresh?: boolean,
-    _context?: PipelineContext,
-  ): string {
-    return this.runDir;
   }
 }
 
@@ -81,7 +60,6 @@ test("appendRunEvent writes through the contract, readRunEvents reads back the u
     { type: "run.started", runId: "run-1" },
     { type: "step.status.changed", runId: "run-1" },
   ]);
-  expect(existsSync(join(runDir, "events.jsonl"))).toBe(false);
 });
 
 /**
@@ -108,20 +86,20 @@ test("appendRunEvent rejects a field the event type does not declare", () => {
 });
 
 test("readRunJournal counts what a typed read leaves out", () => {
-  const runDir = mkdtempSync(join(tmpdir(), "run-journal-counts-"));
-  const store = new FileRunEventStore({ runDir });
-  const run = { runId: basename(runDir), run_dir: runDir, eventStore: store };
+  const db = openRunsDb({ path: ":memory:" });
+  const root = mkdtempSync(join(tmpdir(), "run-journal-counts-"));
+  const store = new SqliteRunStore({ db, cwd: root });
+  const runId = basename(root);
+  store.save({ schemaVersion: 2, runId, name: "quality", pipeline: "quality", steps: [] });
+  const run = { runId, run_dir: root, eventStore: store };
 
   appendRunEvent(run, "run.started", { pipeline: "quality", ticket: null });
-  // What the live feed and a backend stream write into the same file.
-  store.appendAt(runDir, { ts: "2026-08-01T10:00:00.000Z", type: "step.done" } as unknown as RunJournalEvent);
-  // A contracted type whose payload is refused: kept, counted, never projected.
-  store.appendAt(runDir, {
-    ts: "2026-08-01T10:00:01.000Z",
-    type: "step.attempt.started",
-    attempt: 1,
-  } as unknown as RunJournalEvent);
-  writeFileSync(join(runDir, "events.jsonl"), `${readFileSync(join(runDir, "events.jsonl"), "utf-8")}{broken\n`);
+  appendRunEventRows(db, runId, [
+    // An uncontracted type, and a contracted one whose payload is refused: kept, counted, never projected.
+    { ts: "2026-08-01T10:00:00.000Z", type: "step.done", payloadJson: '{"type":"step.done"}' },
+    { ts: "2026-08-01T10:00:01.000Z", type: "step.attempt.started", payloadJson: '{"type":"step.attempt.started"}' },
+    { ts: "2026-08-01T10:00:02.000Z", type: "x", payloadJson: "{broken" },
+  ]);
 
   const report = readRunJournal(run);
   expect(report.entries.map((entry) => entry.kind)).toEqual(["known", "unknown", "invalid"]);
@@ -131,6 +109,7 @@ test("readRunJournal counts what a typed read leaves out", () => {
     unknown: 1,
   });
   expect(readRunEvents(run).map((event) => event.type)).toEqual(["run.started"]);
+  db.close();
 });
 
 test("run-journal: validates the integration contract", () => {
@@ -157,7 +136,7 @@ test("run-journal: validates the integration contract", async () => {
   );
   const context = buildPipelineContext({ ...builtinRegistries(), cwd: root, runnerBin: pipelinePath, runnerDir: root });
   const calls: string[] = [];
-  const stateStore = new MemoryRunStateStore(runDir, calls);
+  const stateStore = new MemoryRunStateStore(calls);
   const eventStore = new MemoryRunEventStore(calls);
 
   const { run } = await loadOrCreateRun({
@@ -197,8 +176,6 @@ test("readRunEvents reads an absent or unreadable journal as empty", () => {
   expect(readRunEvents(runDir)).toEqual([]);
   expect(readRunJournal(runDir)).toEqual(empty);
 
-  mkdirSync(join(runDir, "events.jsonl"));
-  expect(readRunEvents(runDir)).toEqual([]);
   expect(readRunEvents({ run_dir: runDir, runId: undefined, eventStore: undefined })).toEqual([]);
   expect(readRunJournal(runDir)).toEqual(empty);
 });

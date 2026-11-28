@@ -13,6 +13,7 @@ import { NULL_RUN_OUTPUT } from "../run-output.js";
 import { pendingRejection, recordRejection } from "../../work-items/store/decisions.js";
 import { commitPass, readInputs } from "../../work-items/store/step-lock.js";
 import { readRunEvents } from "../../run/record/run-journal.js";
+import { saveRun } from "../../run/record/run-repository.js";
 import { makeRunStep } from "../../run/record/run-step.js";
 import { admitStep, checkInputs } from "./step-admission.js";
 
@@ -82,8 +83,15 @@ async function stampAsIs(ctx: PipelineContext, def: PipelineStep): Promise<void>
   commitPass(ctx, def.id, { pipeline: "p", runId: "r", stampedAt: "2026-01-01T00:00:00.000Z", inputs, outputs }, []);
 }
 
+/** The run as the runner holds it before any admission: recorded, so the
+ *  admission can journal against it. */
+function recordedRun(run: Run): Run {
+  saveRun(run);
+  return run;
+}
+
 async function admitRework(step: RunStep, ctx: PipelineContext) {
-  const run = { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: ctx.cwd, steps: [step] } as Run;
+  const run = recordedRun({ name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: ctx.cwd, steps: [step] } as Run);
   const admission = await admitStep({ run, step, baseCtx: ctx, budget: { cumulative: 0 }, output: NULL_RUN_OUTPUT });
   return { admission, events: readRunEvents(run.run_dir) };
 }
@@ -233,7 +241,14 @@ function deliverableStep(state: Parameters<typeof makeRunStep>[1], def: Partial<
 }
 
 async function admitStamped(step: RunStep, ctx: PipelineContext, fork: { startAt?: string } = {}) {
-  const run = { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: ctx.cwd, steps: [step], ...fork } as Run;
+  const run = recordedRun({
+    name: "p",
+    pipeline: "p",
+    pipeline_path: "p.ts",
+    run_dir: ctx.cwd,
+    steps: [step],
+    ...fork,
+  } as Run);
   const admission = await admitStep({
     run,
     step,
@@ -435,7 +450,7 @@ test("stale: an output edited by hand runs the step, and the journal and the con
   const step = reworkStep({ rework_for: undefined });
   await stampAsIs(ctx, step.def);
   values.set("plan.md", "edited");
-  const run = { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: ctx.cwd, steps: [step] } as Run;
+  const run = recordedRun({ name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: ctx.cwd, steps: [step] } as Run);
   const messages: string[] = [];
   const output = { emit: (event: { type: string; message?: string }) => void messages.push(event.message ?? "") };
 

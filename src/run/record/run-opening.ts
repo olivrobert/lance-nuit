@@ -12,41 +12,43 @@
 // point of the opening where it applies.
 //
 // `--start-at` never reopens a run: `forkRun` writes a new one from the source,
-// and closes the source `SUPERSEDED` when it was unfinished. The caller has
-// already selected and checked the source (`selectForkSource`, `checkForkSource`).
+// and closes the source `SUPERSEDED` when it was unfinished, in one transaction.
+// The caller has already selected and checked the source (`selectForkSource`,
+// `checkForkSource`).
 
+import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
+import type { Pipeline } from "../../definition/index.js";
 import { DEFAULT_SPEC_PATH } from "../../shared/env/tickets.js";
 import type { PipelineContext, PipelineLot } from "../../shared/language/context.js";
-import type { Pipeline } from "../../definition/index.js";
-import type { PersistedRun, PipelineLineageEntry } from "../persisted.js";
-import type { DeepReadonly, RunView } from "../run.js";
-import type { Run, RunStep } from "./run.js";
-import type { RunEventStore, RunLogStore, RunStateStore } from "../storage-ports.js";
 import { log } from "../../shared/runtime/logging.js";
-import type { PersistedAttempt, PersistedStepState } from "../persisted.js";
-import { buildAttemptClosedEvent, closeAttempt, journalAttemptClosed } from "./attempt-closure.js";
+import type { PersistedAttempt, PersistedRun, PersistedStepState, PipelineLineageEntry } from "../persisted.js";
+import type { DeepReadonly, RunView } from "../run.js";
+import type { RunEventStore, RunLogStore, RunStateStore } from "../storage-ports.js";
+import { buildAttemptClosedEvent, closeAttempt } from "./attempt-closure.js";
 import { costIsLowerBound, runProvesUnpricedSpend, runSpend } from "./cost-accounting.js";
-import { appendRunEvent, appendRunEvents, makeRunEvent, type RunJournalEvent } from "./run-journal.js";
+import type { Run, RunStep } from "./run.js";
+import { makeRunEvent, type RunJournalEvent } from "./run-journal.js";
 import { remainingWork } from "./run-predicates.js";
 import { saveRun } from "./run-repository.js";
-import { RUN_SNAPSHOT_VERSION } from "./schema.js";
-import { describeRunSnapshotProblem, hasRunSnapshotEntry, readRunSnapshotDiagnostic } from "./run-snapshot.js";
-import { makeRunStep } from "./run-step.js";
+import { describeRunSnapshotProblem } from "./run-snapshot.js";
 import { isFinishedStatus } from "./run-status.js";
-import { FileRunEventStore } from "./stores/file-run-event-store.js";
+import { makeRunStep } from "./run-step.js";
+import { RUN_SNAPSHOT_VERSION } from "./schema.js";
 import { FileRunLogStore } from "./stores/file-run-log-store.js";
-import { FileRunStateStore } from "./stores/file-run-state-store.js";
 import {
-  allocateRunId,
-  claimRunDir,
-  pipelineRunsDir,
-  pointLatestTo,
-  releaseRunDir,
-  runLockHolder,
-  STATE_FILE,
+  allocateRunDir,
+  claimRun,
+  inRunsTransaction,
+  releaseRun,
+  resolveRunSelection,
+  runLockHolderIn,
+  runStore,
+  selectedSnapshotError,
+  thisRunLockHolder,
 } from "./stores/run-storage.js";
+import { SqliteRunStore, type StoredRunRead, storedRunLabel } from "./stores/sqlite-run-store.js";
 
 /** Where the invocation that opens the run reads artifacts and writes decisions. */
 export interface RunLocation {
@@ -77,7 +79,6 @@ export interface RunScope {
 /** An explicit selection validated before boot. Re-read immediately before
  *  hydration so a deletion or corruption race cannot initialize a run. */
 export interface StrictSnapshotRead {
-  path: string;
   releaseRunLock: boolean;
   expectedIdentity?: { runId: string; pipeline: string; ticket?: string };
 }
@@ -121,23 +122,6 @@ export interface OpenedRun {
    *  that already has its verdict and is reopened counts too: true does not mean
    *  the run had work left. A `PASS` run is opened read-only (`readOnly`). */
   resumed: boolean;
-}
-
-/** Narrowing view for filesystem-backed stores (and test doubles) that expose
- *  path-based helpers outside the logical `RunStateStore` port. */
-type FileBackedStateStore = RunStateStore & {
-  readAt?: FileRunStateStore["readAt"];
-  resolveRunDir?: FileRunStateStore["resolveRunDir"];
-  resolveRunDirSelection?: FileRunStateStore["resolveRunDirSelection"];
-};
-
-function strictSnapshotError(
-  diagnostic: Exclude<ReturnType<typeof readRunSnapshotDiagnostic>, { kind: "valid" }>,
-): Error {
-  return new Error(
-    `Cannot resume selected snapshot ${diagnostic.path}: it ${describeRunSnapshotProblem(diagnostic)}. ` +
-      `Inspect or restore the run files, or use --fresh to start a new run.`,
-  );
 }
 
 /** Merge pipeline definition with persisted state to produce the in-memory Run.
@@ -255,10 +239,6 @@ function buildUnmeteredAuthorizedEvent(run: Pick<Run, "runId" | "budgetScopeId" 
   });
 }
 
-function journalUnmeteredAuthorization(run: Run): void {
-  appendRunEvents(run, [buildUnmeteredAuthorizedEvent(run)]);
-}
-
 const CRASHED_ATTEMPT_REASON = "runner died before the attempt reported its result (crash, OOM, or SIGKILL)";
 
 /**
@@ -304,84 +284,99 @@ interface SelectedDirectory {
   eventStore: RunEventStore;
   logStore: RunLogStore;
   saved: PersistedRun | null;
+  /** A new run takes its lock and `latest` with its first save. */
+  claimOnCreate: boolean;
   /** Release the run lock this opening took, when a refusal leaves the run unopened. */
   releaseLock(): void;
 }
 
-/** Select the run directory and read its snapshot, strictly when a selection
- *  already named an existing one. */
+/** The snapshot a selection named, re-read now: a run that vanished, was
+ *  damaged, or changed identity since it was selected is refused. */
+function strictRead(read: StoredRunRead, request: OpenRunRequest, releaseLock: () => void): PersistedRun {
+  if (read.kind !== "valid") {
+    releaseLock();
+    throw selectedSnapshotError(read);
+  }
+  const expected = request.strictSnapshot?.expectedIdentity;
+  const snapshot = read.run.state;
+  if (
+    expected &&
+    (snapshot.runId !== expected.runId ||
+      snapshot.pipeline !== expected.pipeline ||
+      snapshot.ticket !== expected.ticket)
+  ) {
+    releaseLock();
+    throw new Error(
+      `Cannot resume selected snapshot ${storedRunLabel(read.run.runId)}: snapshot identity changed after selection.`,
+    );
+  }
+  return snapshot;
+}
+
+/** Select the run and read its snapshot, strictly when a selection already
+ *  named an existing one. */
 function selectDirectory(request: OpenRunRequest): SelectedDirectory {
   const { pipeline, ticket, runDir: explicitRunDir, fresh, context } = request;
-  const fallbackStore = new FileRunStateStore({ context, ticket, pipeline: pipeline.name });
-  const stateStore = request.stateStore ?? fallbackStore;
+  const stateStore = request.stateStore ?? runStore({ context, ticket });
+  if (!(stateStore instanceof SqliteRunStore)) return selectForForeignStore(request, stateStore);
+  const storesAt = (dir: string) => ({
+    stateStore,
+    eventStore: request.eventStore ?? stateStore,
+    logStore: request.logStore ?? new FileRunLogStore({ runDir: dir }),
+  });
 
-  const fileBackedStore = stateStore as FileBackedStateStore;
+  if (explicitRunDir !== undefined) {
+    const runId = basename(explicitRunDir);
+    const releaseLock = () => {
+      if (request.strictSnapshot?.releaseRunLock) releaseRun(runId);
+    };
+    const read = stateStore.readStored(runId);
+    // Run ids are global to the database: a row of that id whose logs live
+    // elsewhere is another run, never one to adopt.
+    if (read.kind === "valid" && read.run.logDir !== "" && stateStore.runIdAt(explicitRunDir) !== runId) {
+      releaseLock();
+      throw new Error(
+        `Cannot open run directory ${explicitRunDir}: run id ${runId} already belongs to ${read.run.logDir}.`,
+      );
+    }
+    // A strict selection named a run that existed: its disappearance is an
+    // error, never a new run under the same id.
+    const saved = read.kind === "absent" && !request.strictSnapshot ? null : strictRead(read, request, releaseLock);
+    mkdirSync(explicitRunDir, { recursive: true });
+    return { dir: explicitRunDir, ...storesAt(explicitRunDir), saved, claimOnCreate: false, releaseLock };
+  }
 
-  // A strict explicit selection already has a concrete directory and snapshot
-  // path. The ordinary explicit-dir resolver creates missing directories, which
-  // would turn a post-selection deletion into a fresh run.
-  const strictExplicitSelection = explicitRunDir !== undefined && request.strictSnapshot !== undefined;
-  const resolution = strictExplicitSelection
-    ? undefined
-    : fileBackedStore.resolveRunDirSelection?.(pipeline.name, ticket, explicitRunDir, fresh, context);
-  const dir =
-    (strictExplicitSelection ? explicitRunDir : undefined) ??
-    resolution?.dir ??
-    fileBackedStore.resolveRunDir?.(pipeline.name, ticket, explicitRunDir, fresh, context) ??
-    // A required-only adapter owns the authoritative snapshot but has no local
-    // selector. Its compatibility scratch directory must not inspect or adopt
-    // the filesystem's unrelated `latest` link.
-    fallbackStore.resolveRunDir(
-      pipeline.name,
-      ticket,
-      explicitRunDir,
-      stateStore === fallbackStore ? fresh : true,
-      context,
-    );
-  const eventStore = request.eventStore ?? new FileRunEventStore({ runDir: dir });
-  const logStore = request.logStore ?? new FileRunLogStore({ runDir: dir });
+  const selection = resolveRunSelection(pipeline.name, ticket, fresh, context);
+  if (selection.kind === "new") {
+    return { dir: selection.dir, ...storesAt(selection.dir), saved: null, claimOnCreate: true, releaseLock: () => {} };
+  }
+  const runId = selection.run.runId;
   const releaseLock = () => {
-    if (resolution?.acquiredRunLock || request.strictSnapshot?.releaseRunLock) releaseRunDir(dir);
+    if (selection.acquiredRunLock) releaseRun(runId);
   };
+  // Read again under the lock: the snapshot may have moved since `latest` was read.
+  const saved = strictRead(stateStore.readStored(runId), request, releaseLock);
+  return { dir: selection.dir, ...storesAt(selection.dir), saved, claimOnCreate: false, releaseLock };
+}
 
-  // Resume a valid snapshot; otherwise create a new run.
-  const existingExplicitSnapshot = explicitRunDir !== undefined && hasRunSnapshotEntry(fallbackStore.pathFor(dir));
-  const strictPath =
-    request.strictSnapshot?.path ??
-    (resolution?.selectedSnapshot || existingExplicitSnapshot ? fallbackStore.pathFor(dir) : undefined);
-  const saved = strictPath
-    ? (() => {
-        const diagnostic = readRunSnapshotDiagnostic(strictPath);
-        if (diagnostic.kind !== "valid") {
-          releaseLock();
-          throw strictSnapshotError(diagnostic);
-        }
-        const expected = request.strictSnapshot?.expectedIdentity;
-        if (
-          expected &&
-          (diagnostic.snapshot.runId !== expected.runId ||
-            diagnostic.snapshot.pipeline !== expected.pipeline ||
-            diagnostic.snapshot.ticket !== expected.ticket)
-        ) {
-          releaseLock();
-          throw new Error(
-            `Cannot resume selected snapshot ${diagnostic.path}: snapshot identity changed after selection.`,
-          );
-        }
-        return diagnostic.snapshot;
-      })()
-    : fileBackedStore.readAt
-      ? fileBackedStore.readAt(dir)
-      : // A store exposing its own run-directory resolver also owns the basename
-        // lookup (an in-memory/file-compatible adapter contract). A
-        // required-only injected store has no such locality, so resume through its
-        // authoritative latest snapshot instead of the fallback filesystem dir.
-        fileBackedStore.resolveRunDir
-        ? stateStore.load(basename(dir))
-        : fresh
-          ? null
-          : stateStore.loadLatest(pipeline.name, ticket);
-  return { dir, stateStore, eventStore, logStore, saved, releaseLock };
+/**
+ * A store outside the runs database owns its snapshots but no selection: the
+ * run gets a log directory of its own and resumes through the store's latest
+ * snapshot. No lock and no `latest` are taken for it.
+ */
+function selectForForeignStore(request: OpenRunRequest, stateStore: RunStateStore): SelectedDirectory {
+  const { pipeline, ticket, runDir: explicitRunDir, fresh, context } = request;
+  const dir = explicitRunDir ?? allocateRunDir(pipeline.name, ticket, context);
+  mkdirSync(dir, { recursive: true });
+  return {
+    dir,
+    stateStore,
+    eventStore: request.eventStore ?? new SqliteRunStore({ context }),
+    logStore: request.logStore ?? new FileRunLogStore({ runDir: dir }),
+    saved: fresh ? null : stateStore.loadLatest(pipeline.name, ticket),
+    claimOnCreate: false,
+    releaseLock: () => {},
+  };
 }
 
 /** Restore a snapshot: merge it with the definition, then record what this opening changed — its location, a new
@@ -471,7 +466,7 @@ function create(request: OpenRunRequest, selected: SelectedDirectory): Run {
     makeRunEvent(run, "run.started", { pipeline: run.pipeline, ticket: run.ticket ?? null }),
   ];
   if (run.allow_unmetered === true) events.push(buildUnmeteredAuthorizedEvent(run));
-  saveRun(run, events);
+  saveRun(run, events, selected.claimOnCreate ? { lock: thisRunLockHolder(), latest: true } : undefined);
   return run;
 }
 
@@ -500,7 +495,7 @@ export interface ForkRunRequest {
   /** This invocation's flags: a fork takes none of them from its source. */
   scope: Pick<RunScope, "maxCostUsd" | "budgetApproved" | "allowUnmetered">;
   /** The source run, selected and checked by the caller before any write. */
-  sourceDir: string;
+  sourceRunId: string;
   startAt: string;
 }
 
@@ -512,23 +507,15 @@ interface SettledSource {
   settled: { step: RunStep; attempt: PersistedAttempt }[];
 }
 
-function readSource(request: ForkRunRequest): SettledSource {
-  const diagnostic = readRunSnapshotDiagnostic(join(request.sourceDir, STATE_FILE));
-  if (diagnostic.kind !== "valid") {
-    throw new Error(`--start-at: the source run ${describeRunSnapshotProblem(diagnostic)} (${diagnostic.path}).`);
+function readSource(request: ForkRunRequest, store: SqliteRunStore): SettledSource {
+  const read = store.readStored(request.sourceRunId);
+  if (read.kind !== "valid") {
+    throw new Error(`--start-at: the source run ${describeRunSnapshotProblem(read)} (${read.path}).`);
   }
-  const snapshot = diagnostic.snapshot;
+  const snapshot = read.run.state;
   const run = hydrate(request.pipeline, request.pipelinePath, structuredClone(snapshot), {});
-  run.run_dir = request.sourceDir;
+  run.run_dir = read.run.logDir;
   return { snapshot, run, settled: settleCrashedAttempts(run) };
-}
-
-function heldSourceError(sourceDir: string): Error {
-  const holder = runLockHolder(sourceDir);
-  return new Error(
-    `--start-at: run ${basename(sourceDir)} is held by another runner process${holder ? ` (pid ${holder})` : ""}.` +
-      ` Wait for it to finish, then fork it.`,
-  );
 }
 
 function forkSteps(pipeline: Pipeline, source: Run, startAt: string): RunStep[] {
@@ -562,23 +549,21 @@ interface ChildSpend {
  */
 function unreconciledChildSpend(
   steps: readonly DeepReadonly<Pick<PersistedStepState, "orchestration">>[],
-  context: PipelineContext,
+  store: SqliteRunStore,
   visited: Set<string>,
 ): ChildSpend {
   const outstanding: ChildSpend = { usd: 0, unknown: false };
   for (const step of steps) {
     for (const ref of step.orchestration?.children ?? []) {
-      if (ref.runId === undefined) continue;
-      const dir = join(pipelineRunsDir(ref.pipeline, ref.ticket, context), ref.runId);
-      if (visited.has(dir)) continue;
-      visited.add(dir);
-      const diagnostic = readRunSnapshotDiagnostic(join(dir, STATE_FILE));
-      if (diagnostic.kind !== "valid") {
+      if (ref.runId === undefined || visited.has(ref.runId)) continue;
+      visited.add(ref.runId);
+      const read = store.readStored(ref.runId);
+      if (read.kind !== "valid") {
         if (ref.startedAt !== undefined) outstanding.unknown = true;
         continue;
       }
-      const child = diagnostic.snapshot;
-      const nested = unreconciledChildSpend(child.steps, context, visited);
+      const child = read.run.state;
+      const nested = unreconciledChildSpend(child.steps, store, visited);
       const total = (runSpend(child).usd ?? 0) + nested.usd;
       outstanding.usd += Math.max(0, total - (ref.accountedCostUsd ?? 0));
       const crashed = child.steps.some((state) => state.attempts?.some((attempt) => attempt.status === "running"));
@@ -623,11 +608,15 @@ function newFork(request: ForkRunRequest, source: Run, dir: string, children: Ch
   };
 }
 
-/** Write `status: SUPERSEDED` into a snapshot as it was read, every other field
- *  unchanged. */
-function writeSuperseded(dir: string, snapshot: PersistedRun, supersededBy: string, context: PipelineContext): void {
-  const store = new FileRunStateStore({ context, ticket: snapshot.ticket, pipeline: snapshot.pipeline });
-  store.saveAt({ ...snapshot, status: "SUPERSEDED", supersededBy }, dir);
+/** `status: SUPERSEDED` on a snapshot as it was read, every other field unchanged. */
+function superseded(snapshot: PersistedRun, supersededBy: string): PersistedRun {
+  return {
+    ...snapshot,
+    schemaVersion: RUN_SNAPSHOT_VERSION,
+    status: "SUPERSEDED",
+    supersededBy,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 /** The snapshot with the attempts the fork settled in memory. */
@@ -646,83 +635,94 @@ function withSettledAttempts({ snapshot, run }: SettledSource): PersistedRun {
  *  attempts stay as they are: no definition is loaded for them. A child held by
  *  a live process is left alone. */
 function supersedeChildren(
+  db: Database,
+  store: SqliteRunStore,
   snapshot: PersistedRun,
   supersededBy: string,
-  context: PipelineContext,
   visited: Set<string>,
 ): void {
   for (const step of snapshot.steps) {
     for (const ref of step.orchestration?.children ?? []) {
-      if (ref.runId === undefined) continue;
-      const dir = join(pipelineRunsDir(ref.pipeline, ref.ticket, context), ref.runId);
-      if (visited.has(dir)) continue;
-      visited.add(dir);
-      const diagnostic = readRunSnapshotDiagnostic(join(dir, STATE_FILE));
-      if (diagnostic.kind !== "valid" || isFinishedStatus(diagnostic.snapshot.status)) continue;
-      const claim = claimRunDir(dir);
-      if (!claim.ok) {
+      if (ref.runId === undefined || visited.has(ref.runId)) continue;
+      visited.add(ref.runId);
+      const read = store.readStored(ref.runId);
+      if (read.kind !== "valid" || isFinishedStatus(read.run.state.status)) continue;
+      if (runLockHolderIn(db, ref.runId) !== null) {
         log.warn(`Composed run ${ref.runId} is held by another runner process: it is not superseded.`);
         continue;
       }
-      try {
-        writeSuperseded(dir, diagnostic.snapshot, supersededBy, context);
-        appendRunEvent({ run_dir: dir, runId: ref.runId }, "run.superseded", { supersededBy });
-        supersedeChildren(diagnostic.snapshot, supersededBy, context, visited);
-      } finally {
-        if (claim.acquired) releaseRunDir(dir);
-      }
+      store.saveAt(superseded(read.run.state, supersededBy), null, [
+        makeRunEvent({ runId: ref.runId }, "run.superseded", { supersededBy }),
+      ]);
+      supersedeChildren(db, store, read.run.state, supersededBy, visited);
     }
   }
 }
 
 /** Close an unfinished source `SUPERSEDED` by the fork, with the attempts the
  *  fork settled, then the unfinished runs it composed. */
-function supersedeRun(request: ForkRunRequest, source: SettledSource, supersededBy: string): void {
-  writeSuperseded(request.sourceDir, withSettledAttempts(source), supersededBy, request.context);
-  for (const { step, attempt } of source.settled) journalAttemptClosed(source.run, step, attempt);
-  appendRunEvent(source.run, "run.superseded", { supersededBy });
-  supersedeChildren(source.snapshot, supersededBy, request.context, new Set([request.sourceDir]));
+function supersedeRun(
+  db: Database,
+  store: SqliteRunStore,
+  request: ForkRunRequest,
+  source: SettledSource,
+  supersededBy: string,
+): void {
+  const events = source.settled.map(({ step, attempt }) => buildAttemptClosedEvent(source.run, step, attempt));
+  events.push(makeRunEvent(source.run, "run.superseded", { supersededBy }));
+  store.saveAt(superseded(withSettledAttempts(source), supersededBy), null, events);
+  supersedeChildren(db, store, source.snapshot, supersededBy, new Set([request.sourceRunId]));
+}
+
+function forkEvents(fork: Run): RunJournalEvent[] {
+  const events = [
+    makeRunEvent(fork, "run.forked", {
+      forkedFrom: fork.forkedFrom as string,
+      startAt: fork.startAt as string,
+      inheritedSpendUsd: fork.inheritedSpendUsd ?? 0,
+    }),
+  ];
+  if (fork.allow_unmetered === true) events.push(buildUnmeteredAuthorizedEvent(fork));
+  return events;
 }
 
 /**
  * Fork the source run at `startAt` (`--start-at`): a new run keeps the status,
  * session and orchestration of every step before `startAt`, and starts that step
  * and every later one blank. It inherits what the source spent, crashed attempts
- * included, and becomes `latest`; an unfinished source is then closed
- * `SUPERSEDED`. A crash before `latest` moves leaves an orphan directory, one
- * after it a source still resumable with `--run`: neither loses spend.
+ * included, and becomes `latest`; an unfinished source and the unfinished runs
+ * it composed are closed `SUPERSEDED`. All of it commits in one transaction: a
+ * crash leaves either the source untouched or the fork in place.
  */
 export function forkRun(request: ForkRunRequest): OpenedRun {
-  const { sourceDir, pipeline, ticket, context } = request;
-  const claim = claimRunDir(sourceDir);
-  if (!claim.ok) throw heldSourceError(sourceDir);
+  const { sourceRunId, pipeline, ticket, context } = request;
+  const claim = claimRun(sourceRunId);
+  if (!claim.ok) {
+    throw new Error(
+      `--start-at: run ${sourceRunId} is held by another runner process (pid ${claim.holder}).` +
+        ` Wait for it to finish, then fork it.`,
+    );
+  }
   try {
-    const source = readSource(request);
-    const pipelineDir = pipelineRunsDir(pipeline.name, ticket, context);
-    const dir = join(pipelineDir, allocateRunId(pipelineDir, pipeline.name));
-    mkdirSync(dir, { recursive: true });
-    const forkClaim = claimRunDir(dir);
-    const children = unreconciledChildSpend(source.run.steps, context, new Set([sourceDir]));
+    const store = runStore({ context, ticket });
+    const source = readSource(request, store);
+    const dir = allocateRunDir(pipeline.name, ticket, context);
+    const children = unreconciledChildSpend(source.run.steps, store, new Set([sourceRunId]));
     const fork = newFork(request, source.run, dir, children);
-    fork.stateStore = new FileRunStateStore({ context, ticket, pipeline: pipeline.name });
-    fork.eventStore = new FileRunEventStore({ runDir: dir });
     fork.logStore = new FileRunLogStore({ runDir: dir });
-    try {
-      saveRun(fork);
-      pointLatestTo(pipelineDir, dir);
-    } catch (error) {
-      if (forkClaim.ok && forkClaim.acquired) releaseRunDir(dir);
-      throw error;
-    }
-    if (!isFinishedStatus(source.snapshot.status)) supersedeRun(request, source, fork.runId as string);
-    appendRunEvent(fork, "run.forked", {
-      forkedFrom: fork.forkedFrom as string,
-      startAt: request.startAt,
-      inheritedSpendUsd: fork.inheritedSpendUsd ?? 0,
+    inRunsTransaction((db) => {
+      const inTransaction = runStore({ context, ticket, db });
+      fork.stateStore = inTransaction;
+      fork.eventStore = inTransaction;
+      saveRun(fork, forkEvents(fork), { lock: thisRunLockHolder(), latest: true });
+      if (!isFinishedStatus(source.snapshot.status)) {
+        supersedeRun(db, inTransaction, request, source, fork.runId as string);
+      }
     });
-    if (fork.allow_unmetered === true) journalUnmeteredAuthorization(fork);
+    fork.stateStore = store;
+    fork.eventStore = store;
     return { run: fork, resumed: true };
   } finally {
-    if (claim.acquired) releaseRunDir(sourceDir);
+    if (claim.acquired) releaseRun(sourceRunId);
   }
 }

@@ -46,6 +46,8 @@ export interface RunStateSnapshot {
   isLatest?: boolean;
   /** Sort fallback when the snapshot has no usable date. */
   modifiedAt?: number;
+  /** Human closure the adapter keeps beside the snapshot, if any. */
+  closure?: { schemaVersion: 1; closedAt: string; closedBy: string; runUpdatedAt: string };
 }
 
 export interface LogRefInput {

@@ -6,9 +6,10 @@
 
 import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { cachedProjectRoot, listRunRows, withRunsDb } from "../../src/run/db/index.js";
 
 const runnerEntry = resolve(import.meta.dir, "../../src/runner.ts");
 
@@ -78,15 +79,12 @@ function worktreePath(worktrees: string, repo: string, ticket: string): string {
   return join(worktrees, repo.split("/").pop()!, ticket.toLowerCase());
 }
 
-/** Status of the run snapshot the worktree run left behind. The worktree only
- *  links the work item, and a recursive listing does not follow links: the
- *  snapshot is read from the main clone, where it lives. */
+/** Status of the run snapshot the worktree run left behind, stored under the
+ *  project of the main clone, which the worktree belongs to. */
 function runStatus(repo: string): string | undefined {
-  const snapshots = readdirSync(join(repo, ".lance-nuit"), { recursive: true, encoding: "utf8" }).filter(
-    (entry) => entry.endsWith("state.json") && !entry.includes("latest"),
-  );
-  expect(snapshots).toHaveLength(1);
-  return JSON.parse(readFileSync(join(repo, ".lance-nuit", snapshots[0]!), "utf8")).status;
+  const runs = withRunsDb({}, (db) => listRunRows(db, { projectRoot: cachedProjectRoot(repo) }));
+  expect(runs).toHaveLength(1);
+  return JSON.parse(runs[0]!.stateJson).status;
 }
 
 const PASSING = `export default ({ pipeline, bashStep }: any) =>

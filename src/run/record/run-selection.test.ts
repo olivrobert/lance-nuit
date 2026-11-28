@@ -1,19 +1,12 @@
 import { expect, test } from "bun:test";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  readdirSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { forgetRun, readRunRowOf, runLockPid, type SeedRunOptions, seedRun } from "../../../tests/runs-db.ts";
 import type { PipelineContext } from "../../shared/language/context.js";
+import type { PersistedRun } from "../persisted.js";
 import { discardedResumeNotice, resolveExplicitRunDir, selectExplicitRun } from "./run-selection.js";
-import { pipelineRunsDir, resolveLatestRunSnapshot, resolveRunDir, wouldResumeLatest } from "./stores/run-storage.js";
+import { pipelineRunsDir, resolveRunSelection, wouldResumeLatest } from "./stores/run-storage.js";
 
 function fixtureContext(): PipelineContext {
   const cwd = mkdtempSync(join(tmpdir(), "run-selection-"));
@@ -26,18 +19,14 @@ function writeRun(
   ticket: string,
   runId: string,
   state: Record<string, unknown>,
+  options: Omit<SeedRunOptions, "cwd" | "specPath"> = {},
 ): string {
-  const runDir = join(pipelineRunsDir(pipeline, ticket, context), runId);
-  mkdirSync(runDir, { recursive: true });
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({ schemaVersion: 2, runId, name: pipeline, pipeline, ticket, ...state }),
-  );
-  return runDir;
-}
-
-function pointLatest(context: PipelineContext, pipeline: string, ticket: string, runId: string): void {
-  symlinkSync(runId, join(pipelineRunsDir(pipeline, ticket, context), "latest"));
+  forgetRun(runId);
+  return seedRun({ schemaVersion: 2, runId, name: pipeline, pipeline, ticket, ...state } as PersistedRun, {
+    cwd: context.cwd,
+    specPath: context.config.specPath,
+    ...options,
+  }).logDir;
 }
 
 const ABORTED_LOT_RUN = {
@@ -51,7 +40,9 @@ const ABORTED_LOT_RUN = {
   ],
 };
 
-test("run-selection: validates the integration contract", () => {
+const isLatest = (runId: string) => readRunRowOf(runId)?.isLatest;
+
+test("run-selection: --run selects the named run's directory", () => {
   const context = fixtureContext();
   const runDir = writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
 
@@ -60,48 +51,33 @@ test("run-selection: validates the integration contract", () => {
 
 test("--run takes the run lock and refuses a run held by a live runner", () => {
   const context = fixtureContext();
-  const runDir = writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
-
   // `process.ppid` is alive and is not us: the same shape as a second runner
-  // holding the directory (a worktree sharing `runs/` with the main clone).
-  writeFileSync(join(runDir, "runner.lock"), String(process.ppid));
+  // holding the run (a worktree sharing its project with the main clone).
+  writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN, { lock: { pid: process.ppid } });
 
   expect(() => resolveExplicitRunDir("feature", "DEMO-1", "run-abort", context)).toThrow(
-    /already held by another runner process/,
-  );
-});
-
-// The lock path being unusable is not something to wait for, so the message must
-// not describe a writer that does not exist.
-test("--run reports an unusable lock path instead of a phantom holder", () => {
-  const context = fixtureContext();
-  const runDir = writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
-
-  mkdirSync(join(runDir, "runner.lock"));
-
-  expect(() => resolveExplicitRunDir("feature", "DEMO-1", "run-abort", context)).toThrow(
-    /the lock of run "run-abort" cannot be used\. Lock path .*runner\.lock is not a regular file/,
+    /already held by another runner process \(pid \d+\)/,
   );
 });
 
 test("--run claims the lock so a second process cannot write the same run", () => {
   const context = fixtureContext();
-  const runDir = writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
+  const runDir = writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN, { lock: { pid: 2147483646 } });
 
   expect(resolveExplicitRunDir("feature", "DEMO-1", "run-abort", context)).toBe(runDir);
-  expect(JSON.parse(readFileSync(join(runDir, "runner.lock"), "utf-8")).pid).toBe(process.pid);
+  expect(runLockPid("run-abort")).toBe(process.pid);
 });
 
 test("an implicit resume of a latest held by a live runner fails instead of starting over", () => {
   const context = fixtureContext();
-  const runDir = writeRun(context, "feature", "DEMO-1", "run-live", {
+  const live = {
     status: "RUNNING",
     steps: [
       { id: "plan", status: "done" },
       { id: "build", status: "pending" },
     ],
-  });
-  pointLatest(context, "feature", "DEMO-1", "run-live");
+  };
+  writeRun(context, "feature", "DEMO-1", "run-live", live, { latest: true });
 
   expect(wouldResumeLatest("feature", "DEMO-1", false, context)).toBe(true);
   expect(wouldResumeLatest("feature", "DEMO-1", true, context)).toBe(false);
@@ -109,14 +85,34 @@ test("an implicit resume of a latest held by a live runner fails instead of star
   // Held by a live runner: starting over would replay paid work, so the operator
   // decides. The invocation still counts as a resume, so the clean-tree guard does
   // not mask the held error with an unrelated one.
-  writeFileSync(join(runDir, "runner.lock"), String(process.ppid));
+  writeRun(context, "feature", "DEMO-1", "run-live", live, { latest: true, lock: { pid: process.ppid } });
   expect(wouldResumeLatest("feature", "DEMO-1", false, context)).toBe(true);
-  expect(() => resolveRunDir("feature", "DEMO-1", undefined, false, context)).toThrow(
+  expect(() => resolveRunSelection("feature", "DEMO-1", false, context)).toThrow(
     /held by another runner process \(pid \d+\).*--run.*--fresh/,
   );
-  const pipelineDir = pipelineRunsDir("feature", "DEMO-1", context);
-  expect(readdirSync(pipelineDir).sort()).toEqual(["latest", "run-live"]);
-  expect(readlinkSync(join(pipelineDir, "latest"))).toBe("run-live");
+  expect(readdirSync(pipelineRunsDir("feature", "DEMO-1", context))).toEqual(["run-live"]);
+  expect(isLatest("run-live")).toBe(true);
+});
+
+test("an implicit resume claims the latest run's lock and reports whether it took it", () => {
+  const context = fixtureContext();
+  const runDir = writeRun(
+    context,
+    "feature",
+    "DEMO-1",
+    "run-resume",
+    { status: "RUNNING", steps: [{ id: "plan", status: "pending" }] },
+    { latest: true },
+  );
+
+  expect(resolveRunSelection("feature", "DEMO-1", false, context)).toMatchObject({
+    kind: "resume",
+    dir: runDir,
+    acquiredRunLock: true,
+  });
+  expect(runLockPid("run-resume")).toBe(process.pid);
+  // Re-entrant: this process already owns it.
+  expect(resolveRunSelection("feature", "DEMO-1", false, context)).toMatchObject({ acquiredRunLock: false });
 });
 
 test("run-storage rejects reserved pipeline names before path normalization", () => {
@@ -127,25 +123,34 @@ test("run-storage rejects reserved pipeline names before path normalization", ()
   }
 });
 
-test("--run repoints latest to the selected run: validates the contract", () => {
+test("--run makes the selected run latest only once committed", () => {
   const context = fixtureContext();
-  writeRun(context, "feature", "DEMO-1", "run-neuf", { steps: [{ id: "plan", status: "pending" }] });
-  pointLatest(context, "feature", "DEMO-1", "run-neuf");
+  writeRun(context, "feature", "DEMO-1", "run-neuf", { steps: [{ id: "plan", status: "pending" }] }, { latest: true });
   writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
 
-  resolveExplicitRunDir("feature", "DEMO-1", "run-abort", context);
+  const selection = selectExplicitRun("feature", "DEMO-1", "run-abort", context);
+  expect(isLatest("run-neuf")).toBe(true);
+  selection.commit();
 
-  expect(readlinkSync(join(pipelineRunsDir("feature", "DEMO-1", context), "latest"))).toBe("run-abort");
+  expect(isLatest("run-abort")).toBe(true);
+  expect(isLatest("run-neuf")).toBe(false);
 });
 
-test("run-selection: validates the integration contract", () => {
+test("--run: a run that is not stored is not found", () => {
   const context = fixtureContext();
   writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
 
   expect(() => resolveExplicitRunDir("feature", "DEMO-1", "absent", context)).toThrow(/not found/);
 });
 
-test("run-selection: validates the integration contract", () => {
+test("--run: a run of another project is not found", () => {
+  const context = fixtureContext();
+  writeRun(context, "feature", "DEMO-1", "run-elsewhere", ABORTED_LOT_RUN);
+
+  expect(() => resolveExplicitRunDir("feature", "DEMO-1", "run-elsewhere", fixtureContext())).toThrow(/not found/);
+});
+
+test("--run: a run id that is not a plain name is refused", () => {
   const context = fixtureContext();
   writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
 
@@ -154,7 +159,7 @@ test("run-selection: validates the integration contract", () => {
   );
 });
 
-test("run-selection: validates the integration contract", () => {
+test("--run: a finished run has nothing to resume", () => {
   const context = fixtureContext();
   writeRun(context, "feature", "DEMO-1", "run-finished", {
     status: "PASS",
@@ -195,31 +200,35 @@ test("--run resumes a run whose only missing piece is the verdict", () => {
 });
 
 test("--run reads what is left from the snapshot alone: a step the journal finished is still owed", () => {
-  // The journal is a trace written after each save: a `done` it holds beyond the
-  // snapshot is never read back, so the notice counts the step the snapshot owes.
+  // The journal is a trace: a `done` it holds beyond the snapshot is never read
+  // back, so the notice counts the step the snapshot owes.
   const context = fixtureContext();
-  const runDir = writeRun(context, "feature", "DEMO-1", "run-dead", {
-    status: "RUNNING",
-    outcome: { phase: "create-mr", reason: null, logPath: null, resumable: false },
-    steps: [
-      { id: "plan", status: "done" },
-      { id: "create-mr", status: "running" },
-    ],
-  });
-  writeFileSync(
-    join(runDir, "events.jsonl"),
-    `${JSON.stringify({ ts: "2026-09-05T08:00:00.000Z", type: "step.status.changed", stepId: "create-mr", status: "done" })}\n`,
+  const runDir = writeRun(
+    context,
+    "feature",
+    "DEMO-1",
+    "run-dead",
+    {
+      status: "RUNNING",
+      outcome: { phase: "create-mr", reason: null, logPath: null, resumable: false },
+      steps: [
+        { id: "plan", status: "done" },
+        { id: "create-mr", status: "running" },
+      ],
+    },
+    {
+      latest: true,
+      events: [{ ts: "2026-09-05T08:00:00.000Z", type: "step.status.changed", stepId: "create-mr", status: "done" }],
+    },
   );
-  pointLatest(context, "feature", "DEMO-1", "run-dead");
 
   expect(discardedResumeNotice("feature", "DEMO-1", context)).toContain("1 step(s) remained");
   expect(resolveExplicitRunDir("feature", "DEMO-1", "run-dead", context)).toBe(runDir);
 });
 
-test("--run rejects a snapshot whose persisted identity differs from its directory", () => {
+test("--run rejects a snapshot whose persisted identity differs from the one named", () => {
   const context = fixtureContext();
   writeRun(context, "feature", "DEMO-1", "run-mismatch", {
-    runId: "other-run",
     pipeline: "other-pipeline",
     ticket: "OTHER-1",
     steps: [{ id: "plan", status: "pending" }],
@@ -230,10 +239,9 @@ test("--run rejects a snapshot whose persisted identity differs from its directo
   );
 });
 
-test("run-selection: validates the integration contract", () => {
+test("a latest run its outcome opted out of resuming is announced with the --run that reaches it", () => {
   const context = fixtureContext();
-  writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN);
-  pointLatest(context, "feature", "DEMO-1", "run-abort");
+  writeRun(context, "feature", "DEMO-1", "run-abort", ABORTED_LOT_RUN, { latest: true });
 
   const notice = discardedResumeNotice("feature", "DEMO-1", context);
 
@@ -244,84 +252,71 @@ test("run-selection: validates the integration contract", () => {
 
 test("no warning is emitted for resumable or completed latest runs: validates the contract", () => {
   const context = fixtureContext();
-  writeRun(context, "feature", "DEMO-1", "run-ok", {
-    status: "FAIL",
-    steps: [
-      { id: "plan", status: "done" },
-      { id: "implement", status: "failed" },
-    ],
-  });
-  pointLatest(context, "feature", "DEMO-1", "run-ok");
+  writeRun(
+    context,
+    "feature",
+    "DEMO-1",
+    "run-ok",
+    {
+      status: "FAIL",
+      steps: [
+        { id: "plan", status: "done" },
+        { id: "implement", status: "failed" },
+      ],
+    },
+    { latest: true },
+  );
   expect(discardedResumeNotice("feature", "DEMO-1", context)).toBeUndefined();
 
   const other = fixtureContext();
-  writeRun(other, "feature", "DEMO-2", "run-finished", {
-    status: "PASS",
-    steps: [{ id: "plan", status: "done" }],
-  });
-  pointLatest(other, "feature", "DEMO-2", "run-finished");
+  writeRun(
+    other,
+    "feature",
+    "DEMO-2",
+    "run-finished",
+    { status: "PASS", steps: [{ id: "plan", status: "done" }] },
+    {
+      latest: true,
+    },
+  );
   expect(discardedResumeNotice("feature", "DEMO-2", other)).toBeUndefined();
 });
 
-test("a damaged latest selector fails without creating a run or moving latest", () => {
+test("a damaged latest snapshot fails without creating a run or moving latest", () => {
   const context = fixtureContext();
-  const runDir = writeRun(context, "feature", "DEMO-1", "run-damaged", ABORTED_LOT_RUN);
-  pointLatest(context, "feature", "DEMO-1", "run-damaged");
-  writeFileSync(join(runDir, "state.json"), "{");
-  const pipelineDir = pipelineRunsDir("feature", "DEMO-1", context);
+  writeRun(context, "feature", "DEMO-1", "run-damaged", ABORTED_LOT_RUN, {
+    latest: true,
+    rawState: JSON.stringify({ schemaVersion: 2, runId: "run-damaged", pipeline: "feature", ticket: "DEMO-1" }),
+  });
 
-  expect(() => wouldResumeLatest("feature", "DEMO-1", false, context)).toThrow(/invalid JSON/);
-  expect(() => resolveRunDir("feature", "DEMO-1", undefined, false, context)).toThrow(/invalid JSON/);
-  expect(readlinkSync(join(pipelineDir, "latest"))).toBe("run-damaged");
-  expect(readdirSync(pipelineDir).filter((entry) => entry !== "latest")).toEqual(["run-damaged"]);
+  expect(() => wouldResumeLatest("feature", "DEMO-1", false, context)).toThrow(/malformed run snapshot/);
+  expect(() => resolveRunSelection("feature", "DEMO-1", false, context)).toThrow(/malformed run snapshot/);
+  expect(isLatest("run-damaged")).toBe(true);
+  expect(readdirSync(pipelineRunsDir("feature", "DEMO-1", context))).toEqual(["run-damaged"]);
 });
 
-test("a dangling latest selector and an incompatible snapshot fail, while --fresh deliberately starts over", () => {
-  const dangling = fixtureContext();
-  const danglingDir = pipelineRunsDir("feature", "DEMO-1", dangling);
-  mkdirSync(danglingDir, { recursive: true });
-  symlinkSync("gone", join(danglingDir, "latest"));
-  expect(() => resolveRunDir("feature", "DEMO-1", undefined, false, dangling)).toThrow(/dangling/);
-  expect(readlinkSync(join(danglingDir, "latest"))).toBe("gone");
+test("an incompatible latest snapshot fails, while --fresh deliberately starts over", () => {
+  const context = fixtureContext();
+  const runDir = writeRun(context, "feature", "DEMO-1", "run-old", ABORTED_LOT_RUN, {
+    latest: true,
+    rawState: JSON.stringify({ schemaVersion: 99, runId: "run-old", pipeline: "feature", ticket: "DEMO-1" }),
+  });
 
-  const incompatible = fixtureContext();
-  const runDir = writeRun(incompatible, "feature", "DEMO-1", "run-old", ABORTED_LOT_RUN);
-  pointLatest(incompatible, "feature", "DEMO-1", "run-old");
-  writeFileSync(join(runDir, "state.json"), JSON.stringify({ schemaVersion: 99 }));
-  expect(() => resolveRunDir("feature", "DEMO-1", undefined, false, incompatible)).toThrow(
-    /unsupported schema version/,
-  );
-  const fresh = resolveRunDir("feature", "DEMO-1", undefined, true, incompatible);
-  expect(fresh).not.toBe(runDir);
-  expect(readlinkSync(join(pipelineRunsDir("feature", "DEMO-1", incompatible), "latest"))).toBe(
-    fresh.slice(fresh.lastIndexOf("/") + 1),
-  );
+  expect(() => resolveRunSelection("feature", "DEMO-1", false, context)).toThrow(/unsupported schema version/);
+  const fresh = resolveRunSelection("feature", "DEMO-1", true, context);
+  expect(fresh.kind).toBe("new");
+  expect(fresh.dir).not.toBe(runDir);
+  // The new run becomes latest with its first save, not with its directory.
+  expect(isLatest("run-old")).toBe(true);
 });
 
 test("an invalid explicit selection preserves the existing latest target", () => {
   const context = fixtureContext();
-  writeRun(context, "feature", "DEMO-1", "run-live", ABORTED_LOT_RUN);
-  pointLatest(context, "feature", "DEMO-1", "run-live");
-  const broken = writeRun(context, "feature", "DEMO-1", "run-broken", ABORTED_LOT_RUN);
-  unlinkSync(join(broken, "state.json"));
+  writeRun(context, "feature", "DEMO-1", "run-live", ABORTED_LOT_RUN, { latest: true });
+  forgetRun("run-broken");
 
   expect(() => resolveExplicitRunDir("feature", "DEMO-1", "run-broken", context)).toThrow(/not found/);
-  expect(readlinkSync(join(pipelineRunsDir("feature", "DEMO-1", context), "latest"))).toBe("run-live");
-});
-
-test("latest selection exposes an injected read denial instead of treating it as a fresh run", () => {
-  const context = fixtureContext();
-  writeRun(context, "feature", "DEMO-1", "run-live", ABORTED_LOT_RUN);
-  pointLatest(context, "feature", "DEMO-1", "run-live");
-
-  expect(() =>
-    resolveLatestRunSnapshot("feature", "DEMO-1", context, {
-      readFile: () => {
-        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-      },
-    }),
-  ).toThrow(/EACCES/);
-  expect(readlinkSync(join(pipelineRunsDir("feature", "DEMO-1", context), "latest"))).toBe("run-live");
+  expect(isLatest("run-live")).toBe(true);
 });
 
 test("selectExplicitRun: a finished run has nothing to resume", () => {

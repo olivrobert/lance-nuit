@@ -151,10 +151,12 @@ const RAW_READS =
   /\b(FileRunStateStore|FileRunEventStore|readRunSnapshot|readRunEvents|readRunSnapshotDiagnostic|resolveLatestRunSnapshot)\b|["'`](state\.json|events\.jsonl)["'`]/g;
 
 /**
- * Files outside the run record still allowed to name a raw read. Empty: every
- * reader and store constructor goes through the run record facade.
+ * Files outside the run record still allowed to name a raw read: only the
+ * one-shot importer of the files written before the runs database.
  */
-const ALLOWED: Record<string, string[]> = {};
+const ALLOWED: Record<string, string[]> = {
+  "entry/commands/legacy-runs.ts": ['"events.jsonl"', '"state.json"', "readRunSnapshotDiagnostic"],
+};
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

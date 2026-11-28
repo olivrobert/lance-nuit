@@ -6,8 +6,8 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import type { PipelineContext } from "../../shared/language/context.js";
 import { awaitsHuman } from "../../run/index.js";
+import type { PipelineContext } from "../../shared/language/context.js";
 import { parseAge } from "../../shared/lib/durations.js";
 import { listRunRecords, recordDate } from "./diagnostics-readers.js";
 
@@ -57,9 +57,9 @@ export function cleanLogs(
     if (keepFailed && awaitsHuman(record.status)) continue;
     const stepsDir = join(record.dir, "steps");
     const removed = removeStepLogs(stepsDir);
-    // `events.jsonl` is the append-only audit journal and also the live feed for
-    // the dashboard. It is canonical, so retention never deletes or rewrites it; only the
-    // bulky per-attempt logs are pruned.
+    // The journal lives in the runs database and `feed.jsonl` is the live feed
+    // the dashboard follows: retention never touches either; only the bulky
+    // per-attempt logs are pruned.
     if (removed > 0) {
       runs++;
       files += removed;

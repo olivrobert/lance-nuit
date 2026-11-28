@@ -1,60 +1,56 @@
 // What opening a run writes, in order: the snapshots and the journal events a
 // new run, a resumed run, a run a crash left behind and a composed child resumed
-// on its own leave on disk before the first step runs. The snapshot is written
-// before the journal events that trace it, so the order is part of the
-// contract, not an implementation detail.
+// on its own leave in the runs database before the first step runs. A snapshot
+// commits with the journal events that trace it, in that order, so the order is
+// part of the contract, not an implementation detail.
 
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
-import type { PipelineContext } from "../../shared/language/context.js";
-import type { PersistedRun } from "../../run/persisted.js";
-import type { RunJournalEvent } from "../../run/journal.js";
+import { readRunRowOf, readRunState } from "../../../tests/runs-db.ts";
 import { buildPipelineContext } from "../../definition/pipeline/context.js";
+import { NULL_RUN_OUTPUT } from "../../execution/run-output.js";
+import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
+import { executeRunSteps, stepLoopDeps } from "../../execution/step/step-loop.js";
+import type { RunJournalEvent } from "../../run/journal.js";
+import type { PersistedRun } from "../../run/persisted.js";
 import { openAttempt } from "../../run/record/attempt-lifecycle.js";
+import { writable } from "../../run/record/run.js";
 import { readRunEvents } from "../../run/record/run-journal.js";
 import { selectExplicitRun } from "../../run/record/run-selection.js";
-import { readRunSnapshot } from "../../run/record/run-snapshot.js";
 import { abortRun, finalizeRun, stopRun, updateStep } from "../../run/record/run-transitions.js";
-import { FileRunEventStore } from "../../run/record/stores/file-run-event-store.js";
-import { FileRunStateStore } from "../../run/record/stores/file-run-state-store.js";
-import { pipelineRunsDir, resolveRunDir } from "../../run/record/stores/run-storage.js";
-import { NULL_RUN_OUTPUT } from "../../execution/run-output.js";
-import { executeRunSteps, stepLoopDeps } from "../../execution/step/step-loop.js";
-import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
-import { writable } from "../../run/record/run.js";
+import { allocateRunDir } from "../../run/record/stores/run-storage.js";
+import { SqliteRunStore } from "../../run/record/stores/sqlite-run-store.js";
+import type { PipelineContext } from "../../shared/language/context.js";
 
 /** Every snapshot and journal write a store receives, interleaved. */
 type Write = string;
 
-class RecordingStateStore extends FileRunStateStore {
+/** Records each commit: its snapshot, then the events it carries. */
+class RecordingStore extends SqliteRunStore {
   readonly writes: Write[];
 
-  constructor(context: PipelineContext, ticket: string, pipeline: string, writes: Write[]) {
-    super({ context, ticket, pipeline });
+  constructor(context: PipelineContext, writes: Write[]) {
+    super({ context });
     this.writes = writes;
   }
 
-  override saveAt(run: PersistedRun, runDir: string): void {
-    this.writes.push(`snapshot ${run.status}`);
-    super.saveAt(run, runDir);
-  }
-}
-
-class RecordingEventStore extends FileRunEventStore {
-  readonly writes: Write[];
-
-  constructor(runDir: string, writes: Write[]) {
-    super({ runDir });
-    this.writes = writes;
+  override saveAt(run: PersistedRun, logDir: string | null, events: readonly RunJournalEvent[] = []): void {
+    this.writes.push(`snapshot ${run.status}`, ...events.map((event) => event.type));
+    super.saveAt(run, logDir, events);
   }
 
   override append(runId: string, event: RunJournalEvent): void {
     this.writes.push(event.type);
     super.append(runId, event);
   }
+}
+
+function recordingStores(context: PipelineContext, writes: Write[]) {
+  const store = new RecordingStore(context, writes);
+  return { stateStore: store, eventStore: store };
 }
 
 function pipelineFile(root: string, name = "p"): string {
@@ -80,7 +76,7 @@ function fixture(prefix: string, ticket: string): Fixture {
   const root = mkdtempSync(join(tmpdir(), prefix));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", ticket, undefined, true, ctx);
+  const dir = allocateRunDir("p", ticket, ctx);
   return { root, ctx, path, dir };
 }
 
@@ -98,8 +94,7 @@ async function open(
     runDir: f.dir,
     fresh: false,
     context: ctx,
-    stateStore: new RecordingStateStore(ctx, ticket, "p", writes),
-    eventStore: new RecordingEventStore(f.dir, writes),
+    ...recordingStores(ctx, writes),
     allowUnmetered: extra.allowUnmetered,
     maxCostUsd: extra.maxCostUsd,
     budgetApproved: extra.budgetApproved,
@@ -108,7 +103,7 @@ async function open(
   return { run, resumed, writes };
 }
 
-const snapshotAt = (dir: string) => readRunSnapshot(join(dir, "state.json"))!;
+const snapshotAt = (dir: string) => readRunState(dir)!;
 const journalTypes = (dir: string) => readRunEvents(dir).map((event) => event.type);
 
 test("opening a new run writes its snapshot, then journals the start", async () => {
@@ -135,6 +130,16 @@ test("opening a new run writes its snapshot, then journals the start", async () 
     ["b", "pending"],
   ]);
   expect(run.steps.every((step) => step.attempts.length === 0)).toBe(true);
+});
+
+test("an explicit directory whose name is the id of a run stored elsewhere is refused, never adopted", async () => {
+  const first = fixture("open-clash-a-", "T-clash");
+  await open(first, "T-clash");
+  const other = fixture("open-clash-b-", "T-clash");
+  const clashing = { ...other, dir: join(other.root, basename(first.dir)) };
+
+  await expect(open(clashing, "T-clash")).rejects.toThrow(`already belongs to`);
+  expect(readRunState(first.dir)?.cwd).toBe(first.root);
 });
 
 test("opening a new authorized run journals the authorization after the start", async () => {
@@ -190,14 +195,14 @@ test("reopening a passed run writes nothing and opens it read-only", async () =>
   const { run } = await open(f, "T-pass");
   for (const step of run.steps) updateStep(run, step, "done");
   finalizeRun(run, {});
-  const bytes = readFileSync(join(f.dir, "state.json"), "utf-8");
+  const bytes = readRunRowOf(f.dir)?.stateJson;
 
   const { run: reopened, writes } = await open(f, "T-pass");
 
   expect(writes).toEqual([]);
   expect(reopened.status).toBe("PASS");
   expect(reopened.readOnly).toBe(true);
-  expect(readFileSync(join(f.dir, "state.json"), "utf-8")).toBe(bytes);
+  expect(readRunRowOf(f.dir)?.stateJson).toBe(bytes);
 });
 
 test("reopening a passed run from another place keeps the place it ran from", async () => {
@@ -248,7 +253,7 @@ test("a composed child resumed on its own with --run keeps its lineage and refus
   const root = mkdtempSync(join(tmpdir(), "open-child-run-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "C-1" });
   const childPath = pipelineFile(root, "child");
-  const dir = resolveRunDir("child", "C-1", undefined, true, ctx);
+  const dir = allocateRunDir("child", "C-1", ctx);
   const { run: child } = await loadOrCreateRun({
     pipelinePath: childPath,
     ticket: "C-1",
@@ -276,8 +281,7 @@ test("a composed child resumed on its own with --run keeps its lineage and refus
     runDir: explicit.dir,
     fresh: false,
     context: ctx,
-    stateStore: new RecordingStateStore(ctx, "C-1", "child", writes),
-    eventStore: new RecordingEventStore(explicit.dir, writes),
+    ...recordingStores(ctx, writes),
     allowUnmetered: true,
     strictSnapshot: explicit.strictSnapshot,
     worktree: false,
@@ -325,7 +329,7 @@ test("a composed child records the worktree its parent runs in", async () => {
     finalizeRun(parent, await executeRunSteps(parent, { resuming: false }, stepLoopDeps(NULL_RUN_OUTPUT), ctx));
     expect(parent.status).toBe("PASS");
     const ref = parent.steps[0]!.orchestration!.children[0]!;
-    const child = readRunSnapshot(join(pipelineRunsDir("child", "W-1", ctx), ref.runId!, "state.json"))!;
+    const child = readRunState(ref.runId!)!;
     expect(child).toMatchObject({ worktree: true, cwd: root, parentRunId: parent.runId });
   } finally {
     if (previous === undefined) delete process.env.RUNNER_IN_WORKTREE;

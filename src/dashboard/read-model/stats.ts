@@ -2,13 +2,14 @@
 // What every ticket cost, across every listed project: one row per ticket,
 // summed over its ROOT runs.
 //
-// The runs are the project's history as `lancenuit stats` reads it
-// (`readHistoryRuns`): each from its snapshot while it still reads, with the
-// amount the console report and the morning box print (`runSpend`), and from its
-// `pipeline-history/runs.jsonl` line once it is gone. The CLI and this page list
-// the same runs at the same amounts. Only a run without a `parentRunId` is
-// summed: a composed child's spend is already inside its parent's ledger, the
-// one the budget was enforced against.
+// The runs are the projects' history as `lancenuit stats` reads it
+// (`readHistoryRuns`), in one read of the runs database for every listed
+// project: each with the amount the console report and the morning box print
+// (`runSpend`, recorded on its row), those imported from the former
+// `pipeline-history/runs.jsonl` included. The CLI and this page list the same
+// runs at the same amounts. Only a run without a `parentRunId` is summed: a
+// composed child's spend is already inside its parent's ledger, the one the
+// budget was enforced against.
 //
 // Which tickets are bugs and which are features is the user's vocabulary, not
 // the runner's: `~/.lance-nuit/ui/stats.json` maps pipeline names and artifact
@@ -25,7 +26,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { asFiniteNumber, asRecord } from "../../shared/lib/json-values.js";
 import type { HistoryEntry, HistoryRun, PersistedRun, RunStatus } from "../../run/index.js";
-import { effectiveStatus, isCompleted, readHistoryRuns, type Spend } from "../../run/index.js";
+import { effectiveStatus, isCompleted, readHistoryRuns, runSpend, type Spend } from "../../run/index.js";
 import { reportedCost } from "./cost.js";
 import { workItemLayout } from "../../work-items/index.js";
 import { dashboardPaths } from "../home/index.js";
@@ -203,9 +204,9 @@ interface CollectedRun {
   workItemDirs: readonly string[];
 }
 
-/** The figures of a run, from its snapshot or its history line, before they are checked. */
+/** The figures of a run, from its row and snapshot, before they are checked. */
 interface RunFigures {
-  /** `usd` still unchecked: a history line is a file anybody may have edited. */
+  /** `usd` still unchecked: an imported history line was a file anybody may have edited. */
   spend: Omit<Spend, "usd"> & { usd?: unknown };
   activeMs: unknown;
   createdAt: unknown;
@@ -234,8 +235,8 @@ function statsRun(identity: Pick<StatsRun, "runId" | "pipeline" | "status" | "so
 }
 
 /** A run read from its snapshot. Its `status` is the one the morning box shows
- *  for the same run (`readRun`): a dead runner's RUNNING snapshot is an
- *  interrupted run here too. */
+ *  for the same run: a dead runner's RUNNING snapshot is an interrupted run here
+ *  too. Its active time is the snapshot's ledger, which only a full snapshot holds. */
 function snapshotRunView(
   run: HistoryRun,
   state: PersistedRun,
@@ -246,7 +247,7 @@ function snapshotRunView(
     { runId: run.entry.runId, pipeline: state.pipeline || (run.entry.pipeline ?? ""), status, source: "live" },
     {
       spend: run.spend,
-      activeMs: run.spend.durationMs,
+      activeMs: runSpend(state).durationMs,
       createdAt: state.createdAt,
       updatedAt: state.updatedAt,
       handover: handoverOf(state, steps),
@@ -254,15 +255,16 @@ function snapshotRunView(
   );
 }
 
-/** A history line's status. Its runner finished long ago, so no process can
- *  hold it: a status without a verdict reads as interrupted, as it would live. */
+/** The status of a run only the history kept. Its runner finished long ago, so
+ *  no process can hold it: a status without a verdict reads as interrupted, as
+ *  it would live. */
 function lineStatusOf(value: unknown): ItemStatus {
   const status = typeof value === "string" ? (value as RunStatus) : undefined;
   return effectiveStatus({ status }, () => false).status;
 }
 
-/** A run whose snapshot is gone, from its `runs.jsonl` line: the line holds no
- *  active time and no step statuses, so neither is shown. */
+/** A run only the history kept (imported from `runs.jsonl`): it holds no active
+ *  time and no step statuses, so neither is shown. */
 function lineRunView(run: HistoryRun, entry: HistoryEntry): StatsRun {
   return statsRun(
     { runId: entry.runId, pipeline: entry.pipeline ?? "", status: lineStatusOf(entry.status), source: "history" },
@@ -278,29 +280,34 @@ function lineRunView(run: HistoryRun, entry: HistoryEntry): StatsRun {
 
 /**
  * The ticket a run belongs to: the one it recorded, when that is a plain token,
- * else the folder its snapshot sits in. The recorded one wins because a folder
- * renamed aside — an archived attempt kept next to the ticket — still holds runs
- * of that same ticket.
+ * else the work-item folder its logs sit in. The recorded one wins because a
+ * folder renamed aside — an archived attempt kept next to the ticket — still
+ * holds runs of that same ticket.
  */
-function ticketOfRun(run: HistoryRun): string | undefined {
+function ticketOfRun(run: HistoryRun, folder: string | undefined): string | undefined {
   const recorded = run.read ? run.read.state.ticket : run.entry.ticket;
-  if (isTicketToken(recorded)) return recorded;
-  return run.folder;
+  return isTicketToken(recorded) ? recorded : folder;
 }
 
-/** Every root run of one project that belongs to a ticket. */
-function projectRuns(project: ProjectEntry, steps: ReadonlySet<string> | null): CollectedRun[] {
-  const root = workItemsRoot(project);
+/** Every root run of the listed projects that belongs to a ticket. */
+function projectRuns(projects: readonly ProjectEntry[], steps: ReadonlySet<string> | null): CollectedRun[] {
+  const byCwd = new Map(projects.map((project) => [project.cwd, project]));
+  const locations = projects.map(runsLocationOfProject);
   const collected: CollectedRun[] = [];
-  for (const run of readHistoryRuns(runsLocationOfProject(project))) {
-    if (text(run.entry.parentRunId)) continue;
-    const ticket = ticketOfRun(run);
+  // The process's runs database, the one every other reader of the dashboard
+  // asks: `options.env` locates the dashboard's home, not the runs.
+  for (const run of readHistoryRuns(locations)) {
+    const project = byCwd.get(run.location.cwd);
+    if (!project || text(run.entry.parentRunId)) continue;
+    // The folder comes from a path the database recorded: it enters a path only as a plain token.
+    const folder = isTicketToken(run.folder) ? run.folder : undefined;
+    const ticket = ticketOfRun(run, folder);
     if (!ticket) continue;
     collected.push({
       project: project.name,
       ticket,
       run: run.read ? snapshotRunView(run, run.read.state, run.read.status, steps) : lineRunView(run, run.entry),
-      workItemDirs: [join(root, run.folder ?? ticket)],
+      workItemDirs: [join(workItemsRoot(project), folder ?? ticket)],
     });
   }
   return collected;
@@ -424,7 +431,7 @@ export function readStats(options: ReadModelOptions = {}): StatsRead {
   const rules = parseKindRules(config.status === "ok" ? config.value : undefined);
   const delivery = parseDelivery(config.status === "ok" ? config.value : undefined);
   const projects = readProjects(options).filter((project) => project.found);
-  const runs = projects.flatMap((project) => projectRuns(project, delivery.steps));
+  const runs = projectRuns(projects, delivery.steps);
 
   const byTicket = new Map<string, CollectedRun[]>();
   for (const entry of runs) {

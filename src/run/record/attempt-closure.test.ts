@@ -3,21 +3,24 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PipelineStep } from "../../definition/definition.ts";
-import type { Run, RunStep } from "./run.ts";
-import { makeRunStep, type StepStateInput } from "./run-step.ts";
 import { closeAttempt, journalAttemptClosed, settleAttemptStats } from "./attempt-closure.ts";
-import { measuredAnything } from "./cost-figures.ts";
-import { readRunEvents } from "./run-journal.ts";
 import { allocateAttempt } from "./attempt-lifecycle.ts";
+import { measuredAnything } from "./cost-figures.ts";
+import type { Run, RunStep } from "./run.ts";
+import { readRunEvents } from "./run-journal.ts";
+import { saveRun } from "./run-repository.ts";
+import { makeRunStep, type StepStateInput } from "./run-step.ts";
 
 function makeRun(step: RunStep): Run {
-  return {
+  const run: Run = {
     name: "p",
     pipeline: "p",
     pipeline_path: "p.ts",
     run_dir: mkdtempSync(join(tmpdir(), "attempt-closure-")),
     steps: [step],
   };
+  saveRun(run);
+  return run;
 }
 
 function makeStep(def: Partial<PipelineStep> = {}, state: StepStateInput = {}): RunStep {

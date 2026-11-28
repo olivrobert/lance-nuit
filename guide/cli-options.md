@@ -2,7 +2,7 @@
 
 Source of truth: the `FLAGS` registry in `entry/cli-options.ts`, which drives the
 parser (`entry/cli/parse.ts`) and `runner --help`. The `pipeline` wrapper maps `run`, `single`, `inspect`, `logs`,
-`clean`, `worktree clean`, `stats`, `typecheck`, `lint`, `create`, `approve`, `reject`, `close`, `reopen`, and `list` to these
+`clean`, `worktree clean`, `stats`, `export-runs`, `import-runs`, `migrate-runs`, `typecheck`, `lint`, `create`, `approve`, `reject`, `close`, `reopen`, and `list` to these
 flags.
 
 | Option | Alias | Description |
@@ -16,7 +16,7 @@ flags.
 | `--allow-unmetered` | | Authorize spend nobody can price, and resume a run stopped by `cost-unaccounted`. It lifts that stop only — the spend the runner *did* price still obeys the ceiling. Recorded on the selected run (later resumes need no flag) and propagated to the children it composes. Rejected on an inspection command and under `--scan` |
 | `--replay-interrupted` | | Authorize replaying a step the runner died in (crash, OOM, `SIGKILL`); without it, or a `replayInterrupted` declaration on the step, the resumed run stops before running that step again. Valid for this invocation only, never persisted, and passed to the children it composes. Rejected on an inspection command and under `--scan`. See [Interrupted steps](dsl.md#interrupted-steps) |
 | `--watch` | `-w` | Open a tmux pane with a live stream |
-| `--watch-auto-close` | | With `--watch`, close the pane when the run is terminal (default: keep it open) |
+| `--watch-auto-close` | | With `--watch`, close the pane when the run is terminal, i.e. when the feed shows a `runner.finished` line (default: keep it open) |
 | `--fresh` | `-f` | Ignore `latest` and force a new run. The [freshness lock](dsl.md#input-freshness) belongs to the work item, so steps still up to date are skipped in the new run too; force one with `--start-at` |
 | `--allow-dirty` | | Bypass the clean Git tree guard for a top-level *fresh* run |
 | `--worktree` | | Run in a dedicated Git worktree; optional project hooks perform setup |
@@ -37,7 +37,7 @@ flags.
 | `--reject-only` | | With `--reject`, write the rejection and exit without running, worktree, or project lock. The `lancenuit reject <ticket> <subject> --reason <text> --pipeline <name>` subcommand always implies it |
 | `--close` | | Mark the latest failed, stopped, or aborted run of `--pipeline` as closed by hand, keeping its status. Requires a ticket and `--pipeline`, a name or the path of the pipeline file (`lancenuit close <ticket> --pipeline <name\|path>`): a path designates the pipeline whose runs started from that file or that is named after it, and is refused when it designates several. See [human-control.md](human-control.md#close-a-run-finished-by-hand) |
 | `--reopen` | | Remove the closure written by `--close` (`lancenuit reopen <ticket> --pipeline <name\|path>`), `--pipeline` read as for `--close` |
-| `--inspect` | | Display the latest run of each of a ticket's pipelines, from `state.json`, `closure.json`, the run lock and the work item's `lock.json`: status (`ABORTED (interrupted …)` for a `RUNNING` run no live runner holds, `SUPERSEDED` with `superseded by`), `forked from` with its `--start-at` step, `closed`, duration of the attempts, own spend, inherited spend and budget, `cwd` and worktree, and per step its attempt count, the kind and status of the last attempt, and `[absorbed]` when the stamp in `lock.json` was written by that run. Sub-runs are listed under their parent; a child on another work item reads its status from its own snapshot, the parent's ref when that snapshot is gone. The `journal` line only counts events: it is a trace, never a verdict. Combine with `--run` to select a run and `--pipeline <name>` to keep one pipeline's runs |
+| `--inspect` | | Display the latest run of each of a ticket's pipelines, from the runs database (snapshot, closure and run lock) and the work item's `lock.json`: status (`ABORTED (interrupted …)` for a `RUNNING` run no live runner holds, `SUPERSEDED` with `superseded by`), `forked from` with its `--start-at` step, `closed`, duration of the attempts, own spend, inherited spend and budget, `cwd` and worktree, and per step its attempt count, the kind and status of the last attempt, and `[absorbed]` when the stamp in `lock.json` was written by that run. Sub-runs are listed under their parent; a child on another work item reads its status from its own snapshot, the parent's ref when that snapshot is gone. The `journal` line only counts events: it is a trace, never a verdict. Combine with `--run` to select a run and `--pipeline <name>` to keep one pipeline's runs |
 | `--logs` | | Display a ticket's logs; combine with `--step` and/or `--run` |
 | `--run <runId>` | | Explicitly resume a run, or filter `--inspect`/`--logs` |
 | `--pipeline <name>` with `--inspect` | | Keep the runs of that pipeline name, a composed child whose parent runs another pipeline included. A path, as `-p` takes it, keeps the runs started from that file and those of the pipeline named after it |
@@ -46,10 +46,18 @@ flags.
 | `--logs-only` | | With `--clean`, remove only step log files (snapshots/history are preserved) |
 | `--older-than <duration>` | | With `--clean`, age threshold such as `30d` or `12h` |
 | `--keep-failed` | | With `--clean`, preserve logs from failed, stopped and interrupted runs, a run whose runner died without a verdict included |
-| `--stats` | | Subcommand: summarize the project's runs — each from its snapshot, else its `pipeline-history/runs.jsonl` line — status, cost, tokens, failing phases, per-profile spend |
-| `--since <duration>` | | With `--stats`, keep runs started within `30d`, `12h`, `45m`... A run with no start timestamp is excluded |
+| `--stats` | | Subcommand: summarize the project's runs from the runs database — status, cost, tokens, failing phases, per-profile spend |
+| `--since <duration>` | | With `--stats`, keep runs started within `30d`, `12h`, `45m`... A run with no start timestamp is excluded. With `export-runs`, an ISO date or instant: keep the runs updated since then |
 | `--failures` | | With `--stats`, keep only runs that did not pass |
 | `--include-children` | | With `--stats`, also count nested runs. Excluded by default: a child's usage is already folded into its parent, so counting both doubles the spend |
+| `--export-runs` | | Internal form of `lancenuit export-runs`: write the runs, journals and scans of the runs database as a JSON bundle, to stdout unless `--out` names a file. See [Moving runs between machines](persistence.md#moving-runs-between-machines) |
+| `--project <path>` | | With `export-runs`, export the runs of this project only (resolved to its canonical root); repeat it for several. Without it, every project is exported |
+| `--out <file>` | | With `export-runs`, write the bundle to this file instead of stdout |
+| `--import-runs` | | Internal form of `lancenuit import-runs <file>`: merge a runs bundle into the runs database. Idempotent; a run the database updated past the bundle is kept, and prints `imported runs: N (updated U, skipped S), events: E, scans: K` |
+| `--remap-project <from>=<to>` | | With `import-runs`, store the runs of project `<from>` under `<to>`: project root, project name (the basename of `<to>`), log directories and snapshot `cwd` under `<from>`. Repeatable |
+| `--migrate-runs` | | Internal form of `lancenuit migrate-runs`: import the runs recorded in files before the runs database. See [Importing the former run files](persistence.md#importing-the-former-run-files) |
+| `--root <dir>` | | With `migrate-runs`, a directory searched for projects (a directory holding `.lance-nuit/`, four levels deep at most); repeatable. Default: the current directory |
+| `--dry-run` | | With `migrate-runs`, report what would be imported without writing anything |
 | `--create` | | Create a project/shared pipeline; normally use `lancenuit create <name>` |
 | `--command <command>` | | Bash command for `--create`; required by, and only by, a template that runs one |
 | `--template <id>` | | Starting point for `--create`: `bash` (default), `checked`, `agent`, `review`, `work-item` |
@@ -70,6 +78,9 @@ lancenuit worktree clean PROJ-28
 lancenuit stats
 lancenuit stats -p release --since 30d
 lancenuit stats --failures --limit 20
+lancenuit export-runs --project /srv/project --out /tmp/runs-bundle.json
+lancenuit import-runs /tmp/runs-bundle.json --remap-project /srv/project=$HOME/night/run-42
+lancenuit migrate-runs --root ~/app --root ~/www --dry-run
 lancenuit lint -p release
 lancenuit types install
 lancenuit create release --command 'make release-check'

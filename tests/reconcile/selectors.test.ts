@@ -3,7 +3,7 @@
 // exclusion, the journal says why each step was left out, and the next
 // invocation reconciles them like any other step.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import {
@@ -19,6 +19,7 @@ import {
   PIPELINE,
   type RunSnapshot,
   removeArtifact,
+  rewriteSnapshot,
   run,
   runRaw,
   scratchRoute,
@@ -85,11 +86,10 @@ function writePartialArtifact(cwd: string, name: string): void {
 
 /** Marks step `id` of the `latest` run as an older runner persisted an operator exclusion. */
 function persistLegacyExclusion(cwd: string, id: string): void {
-  const path = join(cwd, ".lance-nuit", "work-items", TICKET, "runs", PIPELINE, latestRunId(cwd), "state.json");
-  const state = JSON.parse(readFileSync(path, "utf8")) as RunSnapshot;
-  const step = state.steps.find((candidate) => candidate.id === id)!;
-  Object.assign(step, { status: "skipped", excluded: true });
-  writeFileSync(path, JSON.stringify(state));
+  rewriteSnapshot(cwd, (state) => {
+    const step = state.steps.find((candidate) => candidate.id === id)!;
+    Object.assign(step, { status: "skipped", excluded: true });
+  });
 }
 
 test("K1: --skip on a first run sets the step aside for that run only, and the next run reconciles it", () => {
@@ -263,6 +263,7 @@ test("--start-at on a first run is refused: there is no run to fork, and nothing
   expect(started.status).toBe(1);
   expect(started.stderr).toContain("has no run to fork");
   expect(existsSync(join(cwd, ".lance-nuit", "work-items", TICKET, "runs"))).toBe(false);
+  expect(mark(cwd).runId).toBeUndefined();
 });
 
 test("--skip under --scan sets the step aside in every ticket's run, and a later scan reconciles it", () => {

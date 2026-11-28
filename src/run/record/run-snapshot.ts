@@ -76,7 +76,12 @@ export function readRunSnapshotDiagnostic(
     const code = errnoCode(error);
     return { kind: "unreadable", path, reason: "io", diagnostic: `cannot read snapshot (${code ?? "I/O error"})` };
   }
+  return diagnoseRunSnapshotText(raw, path);
+}
 
+/** Judge a serialized snapshot; `path` names where it was read from (a file, or
+ *  the run's row in the runs database). */
+export function diagnoseRunSnapshotText(raw: string, path: string): RunSnapshotDiagnostic {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

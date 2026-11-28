@@ -1,7 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { seedRun } from "../../../tests/runs-db.js";
 import { buildPipelineContext } from "../../definition/pipeline/context.js";
 import type { PersistedRun } from "../../run/persisted.js";
 import { pipelineRunsDir } from "../../run/record/stores/run-storage.js";
@@ -55,7 +56,7 @@ test("logs: a run whose directory is not named after its runId still shows its l
   writeFileSync(join(attemptDir, "output.log"), "tests passed\n");
   const state: PersistedRun = {
     schemaVersion: 2,
-    runId: "run-original",
+    runId: `run-original-${basename(root)}`,
     name: "feature",
     pipeline: "feature",
     ticket: "PROJ-1",
@@ -63,7 +64,7 @@ test("logs: a run whose directory is not named after its runId still shows its l
     status: "PASS",
     steps: [{ id: "quality.tests", status: "done", retries: 0 }],
   };
-  writeFileSync(join(runDir, "state.json"), JSON.stringify(state));
+  seedRun(state, { cwd: root, logDir: runDir, latest: true });
 
   const out: string[] = [];
   const stdout = spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {

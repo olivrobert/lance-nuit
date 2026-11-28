@@ -5,6 +5,7 @@
 // (`module-run-db-entry-only` in `.dependency-cruiser.cjs`).
 
 export {
+  applySignalBusyTimeout,
   DEFAULT_BUSY_TIMEOUT_MS,
   LANCENUIT_DB_ENV,
   type OpenRunsDbOptions,
@@ -14,7 +15,57 @@ export {
   SIGNAL_BUSY_TIMEOUT_MS,
   withRunsDb,
 } from "./connection.js";
-export { resolveProjectRoot } from "./project-root.js";
+export { cachedProjectRoot, resolveProjectRoot } from "./project-root.js";
+export {
+  type BundleRun,
+  type BundleScan,
+  bundleMetrics,
+  exportRunsBundle,
+  importBundleRun,
+  importRunsBundle,
+  judgeBundleRun,
+  judgeBundleScan,
+  MAX_RUNS_BUNDLE_BYTES,
+  type ProjectRemap,
+  parseRunsBundle,
+  type RunsBundle,
+  RunsBundleError,
+  type RunsBundleImport,
+  remapRunsBundle,
+  serializeRunsBundle,
+} from "./runs-bundle.js";
+export {
+  ancestorRunLocks,
+  appendRunEventRows,
+  claimRunLock,
+  clearRunClosure,
+  deleteRun,
+  importRunEventRows,
+  insertNewRun,
+  listRunRows,
+  markLatest,
+  type RunEventRow,
+  type RunEventWrite,
+  type RunLockClaim,
+  type RunLockHolder,
+  type RunLockRow,
+  type RunRow,
+  type RunRowClosure,
+  type RunRowFilter,
+  type RunRowMetrics,
+  type RunRowWrite,
+  type RunUpsertMode,
+  readLatestRunRow,
+  readRunEventRows,
+  readRunLock,
+  readRunRow,
+  readRunRowByLogDir,
+  releaseRunLock,
+  setRunClosure,
+  setRunGitInfo,
+  setRunOrigin,
+  upsertRun,
+} from "./runs-table.js";
 export {
   assertCompatibleSchemaVersion,
   FutureSchemaVersionError,
@@ -27,4 +78,5 @@ export {
   SqliteScanStore,
   type SqliteScanStoreOptions,
   type StoredScan,
+  writeStoredScan,
 } from "./sqlite-scan-store.js";

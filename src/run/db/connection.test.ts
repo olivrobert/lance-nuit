@@ -183,3 +183,20 @@ describe("openRunsDb and withRunsDb", () => {
     expect(total).toBe(3 * writesPerWorker);
   });
 });
+
+test("applySignalBusyTimeout: every later connection of the process waits briefly", async () => {
+  // Process-wide on purpose, so it runs in a child: this test process keeps the default.
+  const script = [
+    `import { openRunsDb, applySignalBusyTimeout } from ${JSON.stringify(join(import.meta.dir, "connection.ts"))};`,
+    'const timeout = () => openRunsDb({ path: ":memory:" }).query("PRAGMA busy_timeout").get();',
+    "const before = timeout();",
+    "applySignalBusyTimeout();",
+    "console.log(JSON.stringify([before, timeout()]));",
+  ].join("\n");
+  const child = Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "pipe", env: process.env });
+  const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  expect(err).toBe("");
+  const [before, after] = JSON.parse(out) as Array<Record<string, number>>;
+  expect(Object.values(before!)).toEqual([DEFAULT_BUSY_TIMEOUT_MS]);
+  expect(Object.values(after!)).toEqual([SIGNAL_BUSY_TIMEOUT_MS]);
+});

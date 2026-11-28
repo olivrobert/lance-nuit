@@ -276,10 +276,9 @@ function linkSharedDir(
 
 /** Kit sub-directories the worktree SHARES with the main clone instead of owning.
  *
- * `pipeline-history/` holds `runs.jsonl` — the single cross-run history read by
- * `lancenuit stats` — and `pricing.json`, the rate table for backends that report
- * no cost. Written inside the worktree, both die with it: the runs disappear from
- * the history, and every run priced from that table reads as `unknown` cost.
+ * `pipeline-history/` holds `pricing.json`, the rate table for backends that
+ * report no cost. Written inside the worktree, it dies with it, and every run
+ * priced from that table reads as `unknown` cost.
  *
  * `node_modules/` holds the vendored `lance-nuit/contracts` package an extension
  * in the kit imports. It is git-ignored, so a fresh worktree has none: linked to

@@ -27,6 +27,7 @@ import {
   writeRunLock,
 } from "../../src/dashboard/read-model/test-harness.js";
 import { buildPipelineContext } from "../../src/definition/pipeline/context.js";
+import { runLockPid } from "../runs-db.js";
 
 afterEach(() => cleanupTempDirs());
 
@@ -172,7 +173,7 @@ test("a composed child runs as long as the runner of its root lives, though its 
   const listed = listedProject();
   const { parentDir, childDir } = composedRuns(listed.project);
   writeRunLock(parentDir, process.ppid);
-  expect(existsSync(join(childDir, "runner.lock"))).toBe(false);
+  expect(runLockPid(childDir)).toBeNull();
 
   expect(await childStatusesOf(listed)).toEqual({
     sheet: "RUNNING",

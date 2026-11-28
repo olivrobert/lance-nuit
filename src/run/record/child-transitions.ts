@@ -57,11 +57,11 @@ import type {
 import type { ChildRefView, OrchestrationView, RunStepView, RunView } from "../run.js";
 import { writable } from "./run.js";
 import { makeRunEvent } from "./run-journal.js";
-import { isSettledStatus } from "./run-predicates.js";
 import type { StrictSnapshotRead } from "./run-opening.js";
+import { isSettledStatus } from "./run-predicates.js";
 import { saveRun } from "./run-repository.js";
 import { isCompleted } from "./run-status.js";
-import { allocateRunId, pipelineRunsDir, STATE_FILE } from "./stores/run-storage.js";
+import { allocateRunId, pipelineRunsDir } from "./stores/run-storage.js";
 
 /**
  * The state of an orchestration node, found on its step or created empty, and
@@ -215,14 +215,12 @@ export function bindChildRunDir(
   const pipelineDir = pipelineRunsDir(child.pipeline, child.ticket, child.context);
   const runId = ref.runId ?? newChildRunId(pipelineDir, child.pipeline);
   const runDir = join(pipelineDir, runId);
-  const snapshotPath = join(runDir, STATE_FILE);
   const used = ref.startedAt !== undefined;
   bindChildRun(parent, ref, runId);
   if (!used) return { runDir };
   return {
     runDir,
     strictSnapshot: {
-      path: snapshotPath,
       releaseRunLock: false,
       expectedIdentity: { runId, pipeline: child.pipeline, ticket: child.ticket },
     },

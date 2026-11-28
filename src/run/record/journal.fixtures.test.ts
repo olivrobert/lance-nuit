@@ -2,12 +2,13 @@
 // `events.jsonl` content. Old files interleave journal events, `RunnerEvent`
 // lines and raw backend stream lines; the reader keeps only the contract events.
 import { expect, test } from "bun:test";
-import { copyFileSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { seedRun } from "../../../tests/runs-db.ts";
+import { appendRunEventRows, withRunsDb } from "../db/index.js";
 import { readRunEvents } from "./run-journal.js";
-import { EVENTS_FILE } from "./stores/file-run-event-store.js";
 
 const FIXTURES = fileURLToPath(new URL("../../../tests/fixtures/journal/", import.meta.url));
 
@@ -57,9 +58,21 @@ function fixtureTypes(name: string): string[] {
   return types;
 }
 
+/** A stored run whose journal holds the fixture's lines as they were, one entry each. */
 function journalDir(name: string): string {
   const dir = mkdtempSync(join(tmpdir(), "journal-fixture-"));
-  copyFileSync(join(FIXTURES, name), join(dir, EVENTS_FILE));
+  const runId = basename(dir);
+  seedRun({ schemaVersion: 2, runId, name: "fixture", pipeline: "fixture", steps: [] }, { cwd: dir, logDir: dir });
+  const lines = readFileSync(join(FIXTURES, name), "utf-8")
+    .split("\n")
+    .filter((line) => line.trim());
+  withRunsDb({}, (db) =>
+    appendRunEventRows(
+      db,
+      runId,
+      lines.map((line) => ({ ts: "", type: "", payloadJson: line })),
+    ),
+  );
   return dir;
 }
 

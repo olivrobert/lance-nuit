@@ -1,6 +1,26 @@
 // What other contexts may import from this one: re-exports only, every name with a caller outside.
 // `module-<context>-entry-only` in `.dependency-cruiser.cjs` holds the rule.
-export { SqliteScanStore } from "./db/index.js";
+export type { BundleRun, BundleScan, ProjectRemap, RunsBundle, RunsBundleImport } from "./db/index.js";
+export {
+  applySignalBusyTimeout,
+  bundleMetrics,
+  exportRunsBundle,
+  importBundleRun,
+  importRunsBundle,
+  judgeBundleRun,
+  judgeBundleScan,
+  MAX_RUNS_BUNDLE_BYTES,
+  parseRunsBundle,
+  RunsBundleError,
+  readRunRow,
+  remapRunsBundle,
+  resolveProjectRoot,
+  resolveRunsDbPath,
+  SqliteScanStore,
+  serializeRunsBundle,
+  withRunsDb,
+  writeStoredScan,
+} from "./db/index.js";
 export type { RawJournalEvent, RunJournalCounts, RunJournalEvent, RunJournalKnownEvent } from "./journal.js";
 export type {
   PersistedAttempt,
@@ -49,6 +69,7 @@ export {
   costGate,
   createRunStateStore,
   declareChild,
+  diagnoseRunSnapshotText,
   discardedResumeNotice,
   effectiveStatus,
   effectiveStepStatus,
@@ -91,8 +112,10 @@ export {
   readListedRun,
   readRunHistory,
   readRunJournal,
+  readRunSnapshotDiagnostic,
   recordChildStarted,
   recordDecision,
+  recordOriginOf,
   recordSkip,
   recordStale,
   recordStepVerdict,
@@ -105,10 +128,9 @@ export {
   reportLiveCost,
   reserveAllowance,
   runEnding,
-  runEventsFilePath,
   runFeedFilePath,
+  runMetrics,
   runProvesUnpricedSpend,
-  runSnapshotFile,
   runSpend,
   runsLocationOf,
   runUsage,
@@ -121,7 +143,6 @@ export {
   stopRun,
   strictCostAccountingFor,
   updateStep,
-  VERDICT_STATUSES,
   wouldResumeLatest,
 } from "./record/index.js";
 export type {
@@ -133,12 +154,20 @@ export type {
   RunView,
 } from "./run.js";
 export type { DispatchOutcomeKind, ScanAbort, ScanRecord, ScanTicketState } from "./scan-record.js";
-export type { HistoryAggregate, HistoryEntry, HistoryFilter, HistoryRun, PipelineTotals } from "./stats/index.js";
+export type {
+  HistoryAggregate,
+  HistoryEntry,
+  HistoryFilter,
+  HistoryLine,
+  HistoryRun,
+  PipelineTotals,
+} from "./stats/index.js";
 export {
   emitRunStats,
   fmtInt,
-  readHistory,
+  parseHistoryLines,
   readHistoryRuns,
+  readRunBranches,
   statusBadge,
   summarizeHistory,
 } from "./stats/index.js";

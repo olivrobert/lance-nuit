@@ -1,17 +1,9 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { readLatestStoredRun, readRunJson, readRunRowOf, suiteRunsDbPath } from "../runs-db.ts";
 
 const runnerEntry = resolve(import.meta.dir, "../../src/runner.ts");
 setDefaultTimeout(60_000);
@@ -24,7 +16,7 @@ function runRunner(cwd: string, ...args: string[]): Promise<{ status: number | n
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [runnerEntry, ...args], {
       cwd,
-      env: { ...process.env, PIPELINE_HOME: join(cwd, "shared-kit") },
+      env: { ...process.env, PIPELINE_HOME: join(cwd, "shared-kit"), LANCENUIT_DB: suiteRunsDbPath() },
     });
     let stdout = "";
     let stderr = "";
@@ -91,7 +83,9 @@ function trace(cwd: string): string[] {
 }
 
 function latestRunId(cwd: string): string {
-  return readlinkSync(join(cwd, ".lance-nuit", "work-items", "T-1", "runs", "startat", "latest"));
+  const latest = readLatestStoredRun(cwd, "startat", "T-1");
+  if (!latest) throw new Error("no latest run");
+  return latest.runId;
 }
 
 function runsDir(cwd: string): string {
@@ -104,8 +98,13 @@ function runDirs(cwd: string): string[] {
     .sort();
 }
 
-function stateOf(cwd: string, runId: string): Record<string, any> {
-  return JSON.parse(readFileSync(join(runsDir(cwd), runId, "state.json"), "utf8"));
+function stateOf(runId: string): Record<string, any> {
+  return readRunJson(runId);
+}
+
+/** The stored snapshot of a run, as stored. */
+function storedBytes(runId: string): string | undefined {
+  return readRunRowOf(runId)?.stateJson;
 }
 
 test.concurrent("--start-at forks the failed run: the start step runs, later steps follow the lock, the source is superseded", async () => {
@@ -123,14 +122,14 @@ test.concurrent("--start-at forks the failed run: the start step runs, later ste
     expect(trace(cwd)).toEqual(["implement", "acceptance", "commit", "publish", "acceptance", "publish"]);
     const fork = latestRunId(cwd);
     expect(fork).not.toBe(source);
-    expect(stateOf(cwd, fork)).toMatchObject({ status: "PASS", forkedFrom: source, startAt: "acceptance" });
-    expect(stateOf(cwd, source)).toMatchObject({ status: "SUPERSEDED", supersededBy: fork });
+    expect(stateOf(fork)).toMatchObject({ status: "PASS", forkedFrom: source, startAt: "acceptance" });
+    expect(stateOf(source)).toMatchObject({ status: "SUPERSEDED", supersededBy: fork });
 
-    const superseded = readFileSync(join(runsDir(cwd), source, "state.json"));
+    const superseded = storedBytes(source);
     const resumed = await runRunner(cwd, "T-1", "--run", source);
     expect(resumed.status).not.toBe(0);
     expect(resumed.stderr).toContain(`Run ${source} is finished (SUPERSEDED) and is never written again`);
-    expect(readFileSync(join(runsDir(cwd), source, "state.json"))).toEqual(superseded);
+    expect(storedBytes(source)).toEqual(superseded);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -142,13 +141,13 @@ test.concurrent("--start-at on a PASS run forks a new run and leaves the source'
     writeFileSync(join(cwd, "fixed"), "");
     expect((await runRunner(cwd, "T-1")).status).toBe(0);
     const runId = latestRunId(cwd);
-    const before = readFileSync(join(runsDir(cwd), runId, "state.json"));
+    const before = storedBytes(runId);
 
     const again = await runRunner(cwd, "T-1", "--run", runId, "--start-at", "publish");
 
     expect(again.status).toBe(0);
     expect(trace(cwd)).toEqual(["implement", "acceptance", "commit", "publish", "publish"]);
-    expect(readFileSync(join(runsDir(cwd), runId, "state.json"))).toEqual(before);
+    expect(storedBytes(runId)).toEqual(before);
     expect(latestRunId(cwd)).not.toBe(runId);
     expect(runDirs(cwd)).toHaveLength(2);
   } finally {
@@ -191,7 +190,7 @@ test.concurrent("--start-at refusals write nothing: unknown step, stale step bef
     const unfinished = latestRunId(cwd);
     expect(unfinished).not.toBe(latest);
     const dirs = runDirs(cwd);
-    const snapshots = dirs.map((dir) => readFileSync(join(runsDir(cwd), dir, "state.json"), "utf8"));
+    const snapshots = dirs.map((dir) => storedBytes(dir));
     // Dirty on purpose: the unknown step must be reported before any git check.
     writeFileSync(join(cwd, ".gitignore"), "edited by hand\n", { flag: "a" });
 
@@ -209,7 +208,7 @@ test.concurrent("--start-at refusals write nothing: unknown step, stale step bef
     for (const refused of [typo, olderFork, stale]) expect(refused.status).not.toBe(0);
     expect(runDirs(cwd)).toEqual(dirs);
     expect(latestRunId(cwd)).toBe(unfinished);
-    expect(dirs.map((dir) => readFileSync(join(runsDir(cwd), dir, "state.json"), "utf8"))).toEqual(snapshots);
+    expect(dirs.map((dir) => storedBytes(dir))).toEqual(snapshots);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

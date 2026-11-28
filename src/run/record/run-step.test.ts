@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readRunJson } from "../../../tests/runs-db.ts";
 import type { PipelineStep } from "../../definition/definition.ts";
 import type { Run } from "./run.ts";
 import { saveRun } from "./run-repository.ts";
-import { nextAttemptNumber } from "./run-timeline.ts";
 import { makeRunStep } from "./run-step.ts";
+import { nextAttemptNumber } from "./run-timeline.ts";
 
 const def: PipelineStep = { id: "a", name: "A", command: "true", runner: "bash" };
 
@@ -44,7 +45,7 @@ test("saveRun: validates the contract", () => {
     steps: [makeRunStep(def, { status: "done", retries: 2 })],
   };
   saveRun(run);
-  const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf-8"));
+  const saved = readRunJson(dir);
   // Resume format is UNCHANGED by the definition/state split: runs already on
   // disk remain readable, and no definition leaks into the snapshot.
   expect(saved.steps[0]).toEqual({ id: "a", status: "done", retries: 2, attempts: [] });
@@ -64,7 +65,7 @@ test("saveRun: preserves the timeout retry quota across a snapshot round trip", 
 
   saveRun(run);
 
-  const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf-8"));
+  const saved = readRunJson(dir);
   expect(saved.steps[0].timeout_retries).toBe(2);
   expect(makeRunStep(def, saved.steps[0]).timeout_retries).toBe(2);
 });
@@ -88,7 +89,7 @@ test("saveRun: attempts round-trip through the snapshot and set the next attempt
 
   saveRun(run);
 
-  const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf-8"));
+  const saved = readRunJson(dir);
   expect(saved.steps[0].attempts).toEqual([attempt(1), attempt(3)]);
   expect(nextAttemptNumber(makeRunStep(def, saved.steps[0]))).toBe(4);
 });
@@ -103,6 +104,6 @@ test("saveRun: validates the contract", () => {
     steps: [makeRunStep({ id: "a", name: "A", command: "x", profile: "coder" })],
   };
   saveRun(run);
-  const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf-8"));
+  const saved = readRunJson(dir);
   expect(saved.steps[0].profile).toBe("coder");
 });

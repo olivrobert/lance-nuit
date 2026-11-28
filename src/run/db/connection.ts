@@ -15,6 +15,15 @@ export const RUNS_DB_FILENAME = "runs.sqlite";
 export const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 export const SIGNAL_BUSY_TIMEOUT_MS = 500;
 
+// Process-wide setting: once a signal handler asks for it, every later connection
+// of this process waits briefly, so Ctrl+C never hangs on another writer's lock.
+let processBusyTimeoutMs: number | undefined;
+
+/** Shorten the busy timeout of every connection this process opens from now on. */
+export function applySignalBusyTimeout(): void {
+  processBusyTimeoutMs = SIGNAL_BUSY_TIMEOUT_MS;
+}
+
 export interface OpenRunsDbOptions {
   readonly path?: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -61,7 +70,10 @@ export function openRunsDb(options: OpenRunsDbOptions = {}): Database {
 
   const readonly = options.readonly ?? false;
   const isMemory = dbPath === ":memory:";
-  const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS));
+  const busyTimeoutMs = Math.max(
+    0,
+    Math.trunc(options.busyTimeoutMs ?? processBusyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS),
+  );
 
   if (!readonly && !isMemory) {
     mkdirSync(dirname(dbPath), { recursive: true });

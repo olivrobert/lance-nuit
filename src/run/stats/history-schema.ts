@@ -1,45 +1,40 @@
 //
-// Runtime schema of one line of the central history (`pipeline-history/runs.jsonl`).
+// Runtime schema of one line of the former central history
+// (`pipeline-history/runs.jsonl`), which the runner no longer writes: the import
+// into the runs database reads it with `parseHistoryLines`.
 //
-// The interfaces in `run-stats-projector.ts` and `stats-core.ts` stay the
-// authoritative types: this module imports them and proves, at compile time,
-// that the schema output is assignable to `HistoryEntry` (and `HistoryEntry` to
-// the schema input, so any line the sink can write stays readable). No
-// public type is inferred from a schema, and nothing the installed DSL
-// declarations reach may import this module — `zod` would then leak into
-// projects that never installed it. See `guide/architecture.md`, section
-// "Persistence and observability".
+// The interfaces in `stats-core.ts` stay the authoritative types: this module
+// imports them and proves, at compile time, that the schema output is
+// assignable to `HistoryLine` (and `HistoryLine` to the schema input, so any
+// line a former release wrote stays readable). No public type is inferred from
+// a schema, and nothing the installed DSL declarations reach may import this
+// module — `zod` would then leak into projects that never installed it. See
+// `guide/architecture.md`, section "Persistence and observability".
 //
 // Diagnostic policy for this boundary: a line that fails the schema is NOT an
-// error to raise. `readHistory` skips it and keeps reading, exactly as the
-// hand-written guard did — the sink deliberately preserves lines it cannot
-// parse, and a reader that threw would lose the whole file over one truncated
-// write. `diagnoseHistoryEntry` exposes the reason for tools that want it.
+// error to raise. `parseHistoryLines` skips it and keeps reading — the former
+// writer deliberately preserved lines it could not parse, and a reader that
+// threw would lose the whole file over one truncated write.
+// `diagnoseHistoryEntry` exposes the reason for tools that want it.
 //
-// What stays out of the schema (and in code, in `history-reader.ts`):
-// - timestamp arithmetic: the schema checks that `startedAt` is a string, the
-//   reader decides what an unparsable date means (sorted last, excluded from
-//   `--since`);
-// - the reading of an absent field: `parentRunId` missing means "root run",
-//   `costUsd` missing means "estimate from pricing.json or report as missing";
-// - every aggregation rule (child accounting, cost exactness, fail phases).
-// Rule of thumb: the schema judges one line on its own; anything needing a
-// second source of truth, or a policy, is code.
+// What stays out of the schema: the reading of an absent field (`parentRunId`
+// missing means "root run", `costUsd` missing means "unpriced") belongs to the
+// import. Rule of thumb: the schema judges one line on its own; anything
+// needing a second source of truth, or a policy, is code.
 
 import * as z from "zod";
 import { FAIL_CAUSES } from "../../contracts/backends.js";
 import type { StepFailKind } from "../../contracts/backends.js";
 import type { AssertAssignable, Plain } from "../../shared/lib/type-assertions.js";
 import type { RunOutcomeState, RunOutcomeStopKind, RunStopKind, RunStopState } from "../persisted.js";
-import type { PhaseStats, RunStatsEntry, UsageStatus } from "./run-stats-projector.js";
-import type { TokenCounts } from "./stats-core.js";
+import type { PhaseStats, RunStatsEntry, TokenCounts, UsageStatus } from "./stats-core.js";
 
 /* ------------------------------------------------------------------------- *
  * Compatibility rules
  *
  * - Every object is `looseObject`: a field added by a later release must not
  *   make the line unreadable by an earlier one, and vice versa.
- * - Every field is optional but `runId`, because `HistoryEntry` is
+ * - Every field is optional but `runId`, because `HistoryLine` is
  *   `Partial<RunStatsEntry> & { runId: string }`: a line may predate any schema
  *   addition, and the reader already treats each field as suspect.
  * - A field of the wrong kind, or an enumerated value this release does not
@@ -161,10 +156,33 @@ export const HistoryEntrySchema = z.looseObject({
   costUsd: optionalNumber,
 });
 
+/** One line of the former `runs.jsonl` as read back: every field is suspect,
+ *  because a line may predate a schema addition. */
+export type HistoryLine = Partial<RunStatsEntry> & { runId: string };
+
+/** Every usable line of a `runs.jsonl` text, in file order. A malformed line,
+ *  or one whose shape contradicts the schema, is skipped. */
+export function parseHistoryLines(text: string): HistoryLine[] {
+  const lines: HistoryLine[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      // A truncated write loses its own line, not the file.
+      continue;
+    }
+    const result = HistoryEntrySchema.safeParse(parsed);
+    if (result.success) lines.push(result.data);
+  }
+  return lines;
+}
+
 /** Human-readable reason a value is not a usable history line (not an object,
  * or no `runId`), or undefined when it is. A field that merely reads as absent
- * is not a reason: the line is usable. Not used by `readHistory`, which stays
- * silent by contract. */
+ * is not a reason: the line is usable. Not used by `parseHistoryLines`, which
+ * stays silent by contract. */
 export function diagnoseHistoryEntry(value: unknown): string | undefined {
   const result = HistoryEntrySchema.safeParse(value);
   return result.success ? undefined : z.prettifyError(result.error);
@@ -175,10 +193,8 @@ export function diagnoseHistoryEntry(value: unknown): string | undefined {
  * (see `shared/lib/type-assertions.ts`).
  * ------------------------------------------------------------------------- */
 
-type HistoryEntryShape = Partial<RunStatsEntry> & { runId: string };
-
-type _OutputIsEntry = AssertAssignable<z.output<typeof HistoryEntrySchema>, HistoryEntryShape>;
-type _EntryIsInput = AssertAssignable<Plain<HistoryEntryShape>, z.input<typeof HistoryEntrySchema>>;
+type _OutputIsEntry = AssertAssignable<z.output<typeof HistoryEntrySchema>, HistoryLine>;
+type _EntryIsInput = AssertAssignable<Plain<HistoryLine>, z.input<typeof HistoryEntrySchema>>;
 type _Tokens = AssertAssignable<z.output<typeof TokenCountsSchema>, TokenCounts>;
 type _Phase = AssertAssignable<z.output<typeof PhaseStatsSchema>, PhaseStats>;
 type _Outcome = AssertAssignable<z.output<typeof RunOutcomeStateSchema>, RunOutcomeState>;

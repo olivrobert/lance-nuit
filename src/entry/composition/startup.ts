@@ -222,7 +222,7 @@ function resumeAfterDecision(
   context: PipelineContext,
 ): ApprovalOutcome {
   // The same gate is often lifted from two places — the dashboard, an agent, a
-  // terminal. Resolving a held run fails (`resolveRunDir`), which for a repeated
+  // terminal. Resolving a held run fails (`resolveRunSelection`), which for a repeated
   // approval is a false error: the decision is recorded and the holder resumes.
   const holder = args.fresh ? null : latestRunHolder(pipelineDef.name, args.ticket, context);
   if (holder) {

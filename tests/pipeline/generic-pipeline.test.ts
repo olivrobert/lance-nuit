@@ -8,11 +8,13 @@ import { finalizeRun } from "../../src/run/record/run-transitions.js";
 import { makeRunStep } from "../../src/run/record/run-step.js";
 import { NULL_RUN_OUTPUT } from "../../src/execution/run-output.js";
 import { executeRunSteps, stepLoopDeps } from "../../src/execution/step/step-loop.js";
+import { forgetRun, readRunRowOf } from "../runs-db.ts";
 
 test("generic bash pipeline: an arbitrary identifier never accesses the Jira gateway", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "pipeline-phase5-generic-"));
   const runDir = mkdtempSync(join(tmpdir(), "pipeline-phase5-run-"));
   const ticket = "arbitrary-execution-id";
+  forgetRun("phase5-generic");
   const context = buildPipelineContext({ cwd, ticket });
 
   // The context retains historical Jira values, but any attempt to create or
@@ -49,7 +51,7 @@ test("generic bash pipeline: an arbitrary identifier never accesses the Jira gat
   expect(outcome.failed).toBe(false);
   expect(run.status).toBe("PASS");
   expect(step.status).toBe("done");
-  expect(readFileSync(join(runDir, "state.json"), "utf8")).toContain(ticket);
+  expect(readRunRowOf(run.runId!)?.stateJson).toContain(ticket);
   const attemptLog = readFileSync(join(runDir, "steps", "shell", "attempt-001", "output.log"), "utf8");
   expect(attemptLog).toContain("generic-ok");
 });

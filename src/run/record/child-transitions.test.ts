@@ -3,12 +3,11 @@
 // reference refuses.
 
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { forgetRun, readRunJson } from "../../../tests/runs-db.ts";
 import type { PersistedPipelineOrchestrationState } from "../persisted.js";
-import type { Run, RunStep } from "./run.js";
-import { writable } from "./run.js";
 import {
   bindChildRun,
   commitChildCall,
@@ -20,10 +19,13 @@ import {
   settleChild,
   skipChild,
 } from "./child-transitions.js";
+import type { Run, RunStep } from "./run.js";
+import { writable } from "./run.js";
 import { readRunEvents } from "./run-journal.js";
 import { makeRunStep } from "./run-step.js";
 
 function makeParent(): { parent: Run; step: RunStep; state: PersistedPipelineOrchestrationState } {
+  forgetRun("parent-run");
   const state: PersistedPipelineOrchestrationState = { kind: "runPipeline", children: [] };
   const step = makeRunStep({ id: "compose", name: "Compose", command: "", runner: "pipeline" }, { status: "running" });
   step.orchestration = state;
@@ -39,11 +41,12 @@ function makeParent(): { parent: Run; step: RunStep; state: PersistedPipelineOrc
 }
 
 function snapshotChildren(parent: Run) {
-  const saved = JSON.parse(readFileSync(join(parent.run_dir, "state.json"), "utf8"));
+  const saved = readRunJson(parent.run_dir);
   return saved.steps[0].orchestration.children;
 }
 
 function makeChild(overrides: Partial<Run> = {}): Run {
+  forgetRun("child-run");
   return {
     name: "child",
     pipeline: "child",

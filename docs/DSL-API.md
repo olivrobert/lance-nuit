@@ -659,7 +659,7 @@ export declare function stopUnlessCommand(command: AsyncTemplated<PipelineContex
 
 ## Stop cause
 
-Persisted in `state.json` under `outcome.stop`; not importable from `@lance-nuit/dsl`.
+Persisted in the run snapshot under `outcome.stop`; not importable from `@lance-nuit/dsl`.
 
 ```ts
 /** Expected recovery for a clean stop, in the reader's vocabulary. The first three

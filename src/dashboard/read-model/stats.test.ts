@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { type SeedRun, seedRuns } from "../../run/stats/test-harness.ts";
 import { readStats } from "./stats.ts";
 import {
   cleanupTempDirs,
@@ -8,9 +9,7 @@ import {
   makeTempDir,
   workItemDir,
   writeArtifact,
-  writeHistory,
   writeProjectsFile,
-  writeRun,
 } from "./test-harness.ts";
 
 const originalHome = process.env.PIPELINE_HOME;
@@ -21,6 +20,7 @@ afterEach(() => {
   cleanupTempDirs();
 });
 
+/** A fresh kit home, hence a fresh runs database. */
 function kit(): string {
   const dir = makeTempDir("read-model-home-");
   process.env.PIPELINE_HOME = dir;
@@ -38,9 +38,42 @@ function writeUiFile(home: string, name: string, value: unknown): void {
   writeFileSync(join(home, "ui", name), typeof value === "string" ? value : JSON.stringify(value));
 }
 
+interface Control {
+  duration_ms: number;
+  total_cost_usd: number;
+  cost_estimated?: boolean;
+}
+
+/** A run's snapshot fields, and the columns of its row. The cost columns
+ *  default to what the run's save writes for such a snapshot: its total. */
+type RunFixture = Record<string, unknown> & {
+  runId: string;
+  total_control?: Control;
+  cost_unaccounted?: boolean;
+} & Pick<SeedRun, "costUsd" | "costEstimated" | "costUnknown" | "historyOnly">;
+
+/** A run of `ticket`, its logs in the work item as the runner lays them out. */
+function writeRun(project: string, ticket: string, pipeline: string, fixture: RunFixture): void {
+  const { runId, costUsd, costEstimated, costUnknown, historyOnly, ...state } = fixture;
+  const usd = costUsd ?? state.total_control?.total_cost_usd;
+  seedRuns([
+    {
+      runId,
+      project,
+      pipeline,
+      logDir: join(workItemDir(project, ticket), "runs", pipeline, runId),
+      state: { ticket, ...state },
+      ...(usd !== undefined ? { costUsd: usd } : {}),
+      costEstimated: costEstimated ?? state.total_control?.cost_estimated === true,
+      costUnknown: costUnknown ?? state.cost_unaccounted === true,
+      ...(historyOnly ? { historyOnly } : {}),
+    },
+  ]);
+}
+
 const control = (usd: number, ms: number) => ({ duration_ms: ms, total_cost_usd: usd });
 
-test("stats: a ticket sums its root runs across pipelines, each run read once despite `latest`", () => {
+test("stats: a ticket sums its root runs across pipelines", () => {
   const home = kit();
   const project = listedProject(home);
   writeRun(project, "DEMO-1", "triage", {
@@ -57,7 +90,6 @@ test("stats: a ticket sums its root runs across pipelines, each run read once de
     updatedAt: "2026-09-02T09:00:00.000Z",
     total_control: control(2.5, 120_000),
   });
-  // `latest` now points at b-2: b-1 is still counted, b-2 only once.
   writeRun(project, "DEMO-1", "bugfix", {
     runId: "b-2",
     status: "PASS",
@@ -124,6 +156,29 @@ test("stats: a run kept in a folder renamed aside belongs to the ticket it recor
 
   expect(tickets.map((ticket) => ticket.key)).toEqual(["demo-app/DEMO-4"]);
   expect(tickets[0]?.cost.usd).toBe(3);
+});
+
+test("stats: a run that recorded no ticket belongs to the work-item folder holding its logs", () => {
+  const home = kit();
+  const project = listedProject(home);
+  writeRun(project, "DEMO-13", "feature", { runId: "r-1", ticket: undefined, total_control: control(1, 1) });
+  writeArtifact(project, "DEMO-13", "bug.json", "{}");
+  writeUiFile(home, "stats.json", { kinds: { artifacts: [{ file: "bug.json", kind: "bug" }] } });
+
+  expect(readStats().tickets.map((ticket) => [ticket.key, ticket.kind])).toEqual([["demo-app/DEMO-13", "bug"]]);
+});
+
+test("stats: every listed project is read, and a run of a project no longer listed is not", () => {
+  const home = kit();
+  const first = makeProject("first-app");
+  const second = makeProject("second-app");
+  const unlisted = makeProject("unlisted-app");
+  writeProjectsFile(home, [first, second]);
+  writeRun(first, "A-1", "feature", { runId: "a", total_control: control(1, 1) });
+  writeRun(second, "B-1", "feature", { runId: "b", total_control: control(2, 1) });
+  writeRun(unlisted, "C-1", "feature", { runId: "c", total_control: control(4, 1) });
+
+  expect(readStats().tickets.map((ticket) => ticket.key)).toEqual(["second-app/B-1", "first-app/A-1"]);
 });
 
 test("stats: without rules every ticket is `other`", () => {
@@ -252,25 +307,36 @@ test("stats: with shipping steps, a ticket passes once a run reached its handove
   expect(byTicket.get("DEMO-34")).toMatchObject({ outcome: "PASS", runs: [{ handover: "failed" }] });
 });
 
-test("stats: a run whose snapshot is gone is read from its runs.jsonl line", () => {
+test("stats: a run only the history kept counts at its recorded figures", () => {
   const home = kit();
   const project = listedProject(home);
   writeRun(project, "DEMO-11", "feature", { runId: "r-1", total_control: control(5, 10) });
-  writeHistory(project, [
-    // Written before a resume the snapshot already holds: the snapshot wins.
-    { runId: "r-1", pipeline: "feature", ticket: "DEMO-11", costUsd: 99 },
-    { runId: "gone", pipeline: "feature", ticket: "DEMO-11", status: "FAIL", costUsd: 1, costStatus: "partial" },
-    { runId: "gone-child", pipeline: "lot", ticket: "DEMO-11", parentRunId: "gone", costUsd: 0.5 },
+  writeRun(project, "DEMO-11", "feature", {
+    runId: "gone",
+    historyOnly: true,
+    status: "FAIL",
+    costUsd: 1,
+    costEstimated: true,
+  });
+  writeRun(project, "DEMO-11", "lot", { runId: "gone-child", historyOnly: true, parentRunId: "gone", costUsd: 0.5 });
+  writeRun(project, "OLD-1", "bugfix", {
+    runId: "x",
+    historyOnly: true,
+    costUsd: 2,
+    costUnknown: true,
+    createdAt: "2026-07-01T00:00:00.000Z",
+    updatedAt: "2026-07-01T01:00:00.000Z",
+  });
+  // A run started without a work item belongs to no ticket.
+  seedRuns([
     {
-      runId: "x",
-      pipeline: "bugfix",
-      ticket: "OLD-1",
-      costUsd: 2,
-      costUnknown: true,
-      startedAt: "2026-07-01T00:00:00.000Z",
-      endedAt: "2026-07-01T01:00:00.000Z",
+      runId: "no-ticket",
+      project,
+      pipeline: "release",
+      historyOnly: true,
+      logDir: join(project, ".lance-nuit", "runs", "release", "no-ticket"),
+      costUsd: 3,
     },
-    { runId: "no-ticket", pipeline: "release", ticket: null, costUsd: 3 },
   ]);
 
   const { tickets } = readStats();
@@ -290,24 +356,12 @@ test("stats: a run whose snapshot is gone is read from its runs.jsonl line", () 
     cost: { usd: 2, estimated: false, unknown: true },
     firstAt: "2026-07-01T00:00:00.000Z",
     lastAt: "2026-07-01T01:00:00.000Z",
-    // A line without a verdict, on a run nothing holds any more: an interrupted
-    // run, as the morning box would serve it from its snapshot.
+    // No verdict, on a run nothing holds any more: an interrupted run, as the
+    // morning box would serve it from its snapshot.
     outcome: "ABORTED",
   });
-  // The line holds neither the active time nor the step statuses.
+  // The history holds neither the active time nor the step statuses.
   expect(old?.activeMs).toBeUndefined();
-});
-
-test("stats: a snapshot this release no longer reads falls back to its line", () => {
-  const home = kit();
-  const project = listedProject(home);
-  const runDir = writeRun(project, "DEMO-12", "feature", { runId: "v2", total_control: control(7, 1) });
-  writeFileSync(join(runDir, "state.json"), JSON.stringify({ schemaVersion: 2, runId: "v2", steps: [] }));
-  writeHistory(project, [{ runId: "v2", pipeline: "feature", ticket: "DEMO-12", status: "PASS", costUsd: 4 }]);
-
-  const [ticket] = readStats().tickets;
-
-  expect(ticket).toMatchObject({ ticket: "DEMO-12", source: "history", cost: { usd: 4 }, outcome: "PASS" });
 });
 
 test("stats: tickets are sorted costliest first", () => {
@@ -318,14 +372,4 @@ test("stats: tickets are sorted costliest first", () => {
   writeRun(project, "DEMO-C", "feature", { runId: "c" });
 
   expect(readStats().tickets.map((ticket) => ticket.ticket)).toEqual(["DEMO-B", "DEMO-A", "DEMO-C"]);
-});
-
-test("stats: a stray link to a run of another pipeline does not count it twice", () => {
-  const home = kit();
-  const project = listedProject(home);
-  const runDir = writeRun(project, "DEMO-D", "feature", { runId: "a", total_control: control(2, 1) });
-  mkdirSync(join(workItemDir(project, "DEMO-D"), "runs", "alias"), { recursive: true });
-  symlinkSync(runDir, join(workItemDir(project, "DEMO-D"), "runs", "alias", "a-copy"));
-
-  expect(readStats().tickets[0]?.cost.usd).toBe(2);
 });

@@ -8,13 +8,14 @@ import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Run } from "./run.js";
 import type { RunBudget } from "./budget.js";
 import { inheritChildBudgetStop, ledgerStops, recordCostStop } from "./cost-stop-events.js";
+import type { Run } from "./run.js";
 import { readRunEvents } from "./run-journal.js";
+import { saveRun } from "./run-repository.js";
 
 function makeRun(maxCostUsd?: number): Run {
-  return {
+  const run: Run = {
     name: "p",
     pipeline: "p",
     pipeline_path: "p.ts",
@@ -25,6 +26,8 @@ function makeRun(maxCostUsd?: number): Run {
       { id: "b", def: { id: "b", name: "b", command: "x" }, status: "pending", retries: 0 },
     ] as Run["steps"],
   };
+  saveRun(run);
+  return run;
 }
 
 function eventsOf(run: Run, type: string) {

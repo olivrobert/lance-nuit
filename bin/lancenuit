@@ -124,6 +124,15 @@ case "$VERB" in
   stats)
     exec "$RUNNER_BIN" "$RUNNER_ENTRY" --stats "$@"
     ;;
+  export-runs)
+    exec "$RUNNER_BIN" "$RUNNER_ENTRY" --export-runs "$@"
+    ;;
+  import-runs)
+    exec "$RUNNER_BIN" "$RUNNER_ENTRY" --import-runs "$@"
+    ;;
+  migrate-runs)
+    exec "$RUNNER_BIN" "$RUNNER_ENTRY" --migrate-runs "$@"
+    ;;
   ui)
     exec "$RUNNER_BIN" "$RUNNER_ENTRY" --ui "$@"
     ;;

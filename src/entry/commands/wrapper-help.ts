@@ -96,6 +96,24 @@ export const WRAPPER_COMMANDS: readonly WrapperCommand[] = [
     desc: "Summarize run history across runs: status, cost, tokens, failing phases.",
   },
   {
+    verb: "export-runs",
+    flag: "--export-runs",
+    usage: "export-runs [--project <path>]... [--since <iso>] [--out <file>]",
+    desc: "Write the runs, journals and scans of the runs database as a JSON bundle (default: stdout).",
+  },
+  {
+    verb: "import-runs",
+    flag: "--import-runs",
+    usage: "import-runs <file> [--remap-project <from>=<to>]...",
+    desc: "Merge a runs bundle into the runs database; a run updated here since is kept.",
+  },
+  {
+    verb: "migrate-runs",
+    flag: "--migrate-runs",
+    usage: "migrate-runs [--root <dir>]... [--dry-run]",
+    desc: "Import the runs recorded in files before the runs database; the files are left in place.",
+  },
+  {
     verb: "ui",
     flag: "--ui",
     usage: "ui [--port <n>]",

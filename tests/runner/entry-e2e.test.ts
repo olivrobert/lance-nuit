@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { cachedProjectRoot, listRunRows, withRunsDb } from "../../src/run/db/index.js";
 
 const runnerEntry = resolve(import.meta.dir, "../../src/runner.ts");
 
@@ -106,12 +107,11 @@ test.concurrent("a usage error is reported and exits 1 without booting", async (
   }
 });
 
-/** The run's `state.json`, or `undefined` before the runner wrote it. */
+/** The run's stored snapshot, or `undefined` before the runner wrote it. */
 function runState(cwd: string): Record<string, any> | undefined {
-  const file = readdirSync(cwd, { recursive: true, encoding: "utf8" }).find(
-    (entry) => entry.endsWith("state.json") && entry.includes("/runs/") && !entry.includes("/latest/"),
-  );
-  return file ? JSON.parse(readFileSync(join(cwd, file), "utf8")) : undefined;
+  const runs = withRunsDb({}, (db) => listRunRows(db, { projectRoot: cachedProjectRoot(cwd) }));
+  expect(runs.length).toBeLessThanOrEqual(1);
+  return runs[0] ? JSON.parse(runs[0].stateJson) : undefined;
 }
 
 test.concurrent("a runner killed while its attempt runs leaves it running; the resume closes it as crashed before replaying", async () => {

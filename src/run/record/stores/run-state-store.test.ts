@@ -1,15 +1,16 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { builtinRegistries } from "../../../../tests/builtin-registries.ts";
+import { readRunRowOf } from "../../../../tests/runs-db.ts";
+import { buildPipelineContext } from "../../../definition/pipeline/context.js";
+import { loadOrCreateRun } from "../../../execution/step/load-or-create-run.js";
 import type { PipelineContext } from "../../../shared/language/context.js";
 import type { PersistedRun, PersistedStepState } from "../../persisted.js";
 import type { RunStateStore } from "../../storage-ports.js";
-import { buildPipelineContext } from "../../../definition/pipeline/context.js";
-import { loadOrCreateRun } from "../../../execution/step/load-or-create-run.js";
-import { isPersistedRunComplete, isPersistedRunResumable } from "../run-predicates.js";
-import { builtinRegistries } from "../../../../tests/builtin-registries.ts";
 import { writable } from "../run.js";
+import { isPersistedRunComplete, isPersistedRunResumable } from "../run-predicates.js";
 
 class MemoryRunStateStore implements RunStateStore {
   readonly snapshots = new Map<string, PersistedRun>();
@@ -122,7 +123,8 @@ test("run-state-store: validates the integration contract", async () => {
     steps: [{ id: "inspect", status: "pending" }],
   });
   expect(store.loadLatest("fixture")).toBe(store.calls.save[0]!);
-  expect(existsSync(join(runDir, "state.json"))).toBe(false);
+  // The injected store owns the snapshot: the runs database holds no row for it.
+  expect(readRunRowOf(run.runId!)).toBeNull();
 
   const { run: resumed } = await loadOrCreateRun({
     pipelinePath,
@@ -139,7 +141,8 @@ test("run-state-store: validates the integration contract", async () => {
     { pipeline: "fixture", ticket: undefined },
   ]);
   expect(store.calls.save).toHaveLength(2);
-  expect(existsSync(join(runDir, "state.json"))).toBe(false);
+  // The injected store owns the snapshot: the runs database holds no row for it.
+  expect(readRunRowOf(run.runId!)).toBeNull();
 });
 
 test("loadOrCreateRun resumes via loadLatest for has store without extension local: validates the contract", async () => {

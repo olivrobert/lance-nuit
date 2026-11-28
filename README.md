@@ -110,7 +110,6 @@ Executed steps
 
 Files
   run     .lance-nuit/work-items/PROJ-42/runs/nightly/20260903-031504
-  events  .lance-nuit/work-items/PROJ-42/runs/nightly/20260903-031504/events.jsonl
   log     .lance-nuit/work-items/PROJ-42/runs/nightly/20260903-031504/steps/test/attempt-002/output.log
 ```
 
@@ -202,7 +201,7 @@ lancenuit run PROJ-42 --pipeline nightly
 A fresh run refuses to start on a dirty Git tree.
 
 If the process is interrupted or a step fails, run the same command again. It
-resumes from its `state.json`, the run's only execution record; a run that
+resumes from its snapshot in the runs database (`~/.lance-nuit/runs.sqlite`), the run's only execution record; a run that
 passed is never written again. Add `--fresh` only when you want a brand-new run. Either way, a step that
 already succeeded is skipped while the inputs and outputs it declares are
 unchanged ([input freshness](guide/dsl.md#input-freshness)).
@@ -230,7 +229,7 @@ lancenuit approve release-42 release --pipeline release
 lancenuit clean --logs-only --older-than 30d
 ```
 
-`inspect` reads each run's `state.json`: status, spend against the budget,
+`inspect` reads each run's snapshot: status, spend against the budget,
 attempts per step, fork lineage and sub-runs ([options](guide/cli-options.md)).
 
 `lancenuit ui` serves a local [dashboard](guide/usage.md#dashboard): a review

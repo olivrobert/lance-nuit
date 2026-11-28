@@ -163,7 +163,7 @@ const SECTIONS: Section[] = [
     title: "Stop cause",
     file: "shared/language/run-stop.d.ts",
     names: ["RunStopKind", "RunStopState"],
-    note: "Persisted in `state.json` under `outcome.stop`; not importable from `@lance-nuit/dsl`.",
+    note: "Persisted in the run snapshot under `outcome.stop`; not importable from `@lance-nuit/dsl`.",
   },
   {
     title: "Profile × backend compatibility",

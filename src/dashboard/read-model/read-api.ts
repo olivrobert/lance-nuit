@@ -10,8 +10,8 @@
 //
 // Nothing is cached across calls: an answer is the disk as it is now.
 
-import type { HistoryEntry, PersistedRun, RunRead, Spend } from "../../run/index.js";
-import { awaitsHuman, listWorkItemRootRuns, readHistory, runSpend } from "../../run/index.js";
+import type { PersistedRun, RunRead, Spend } from "../../run/index.js";
+import { awaitsHuman, listWorkItemRootRuns, readRunBranches, runSpend } from "../../run/index.js";
 import { readTicketTitle } from "./items.js";
 import { type ProjectEntry, type ReadModelOptions, readProjects, ticketUrl } from "./projects.js";
 import {
@@ -140,7 +140,7 @@ function apiStepOf(step: RunRecapStep): ApiStep {
 
 /** What every run of a project shares: read once per call, not once per run. */
 interface ProjectReads {
-  history: HistoryEntry[];
+  branches: ReadonlyMap<string, string>;
   titles: Map<string, string | undefined>;
 }
 
@@ -151,10 +151,9 @@ function titleOf(found: FoundRun, reads: ProjectReads): string | undefined {
   return reads.titles.get(found.ticket);
 }
 
-/** Branch of the run, as the central history recorded it when the run finished. */
+/** Branch of the run, as its row recorded it when the run finished. */
 function branchOf(runId: string, reads: ProjectReads): string | undefined {
-  const branch = reads.history.find((entry) => entry.runId === runId)?.branch;
-  return typeof branch === "string" && branch.length > 0 ? branch : undefined;
+  return reads.branches.get(runId);
 }
 
 async function apiRunOf(found: FoundRun, reads: ProjectReads): Promise<ApiRun> {
@@ -211,7 +210,7 @@ function newestFirst(a: FoundRun, b: FoundRun): number {
 function projectReads(project: ProjectEntry, cache: Map<string, ProjectReads>): ProjectReads {
   let reads = cache.get(project.cwd);
   if (!reads) {
-    reads = { history: readHistory(project.cwd), titles: new Map() };
+    reads = { branches: readRunBranches(project.cwd), titles: new Map() };
     cache.set(project.cwd, reads);
   }
   return reads;

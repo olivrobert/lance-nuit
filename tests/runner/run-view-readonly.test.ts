@@ -290,15 +290,16 @@ const HANDED_OUT: Record<string, string[]> = {
   listWorkItemLatestRuns: RUN_COPY,
   listWorkItemRootRuns: RUN_COPY,
   readChildRun: RUN_COPY,
+  // A snapshot file written before the runs database, parsed for `migrate-runs`.
+  RunSnapshotDiagnostic: RUN_COPY,
+  diagnoseRunSnapshotText: RUN_COPY,
+  readRunSnapshotDiagnostic: RUN_COPY,
   // Attempts and events read back from the journal for the call.
   RunHistory: [...EVENT_VALUES, "PersistedAttempt"].sort(),
   readRunHistory: [...EVENT_VALUES, "PersistedAttempt"].sort(),
   RunJournalReport: EVENT_VALUES,
   readRunJournal: EVENT_VALUES,
   lastFeedEvent: EVENT_VALUES,
-  // The file store: reads copies from disk, and is given what the run
-  // record writes (see GIVEN_TO_STORES).
-  FileRunEventStore: EVENT_VALUES,
   // What a spawn returned, which the caller gives `settleAttempt`: built by the
   // backend, never read from a run. The figures are copied into the run; the
   // session is kept as it is, and the scan below checks no caller writes it.

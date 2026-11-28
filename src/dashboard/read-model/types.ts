@@ -147,7 +147,7 @@ export interface Item {
   /** True when the run executed inside a worktree. */
   worktree: boolean;
   /** Latest dashboard launch for this item, when one exists. An alive launch puts
-   *  the item in the `running` group whatever `state.json` still says. */
+   *  the item in the `running` group whatever the run's snapshot still says. */
   launch?: Launch;
   /** Present while a hand closure still describes the run: the item is then in
    *  the `done` group whatever its status. */
@@ -443,8 +443,8 @@ export type TicketOutcome = ItemStatus | "UNSHIPPED";
  *  revoked tracker token, a locked git config. */
 export type StatsHandover = "shipped" | "failed";
 
-/** Where a run's figures were read: its `state.json`, or, once that is gone or
- *  no longer reads, its line in `pipeline-history/runs.jsonl`. */
+/** Where a run's figures were read: its full snapshot in the runs database, or
+ *  the summary imported from the former `pipeline-history/runs.jsonl`. */
 export type StatsSource = "live" | "history";
 
 /** One root run, as the stats screen unfolds it under its ticket. */

@@ -12,16 +12,17 @@ item normally looks like this:
 ├── reports/                   # disposable machine/human reports
 │   └── <LOT-ID>/              # isolated reports for a batch sub-run
 ├── decisions/                 # hash-locked approval and rejection records
-└── runs/<pipeline>/
-    ├── latest -> <run-id>     # authoritative resumable selector
-    └── <run-id>/
-        ├── state.json         # the execution record
-        ├── events.jsonl       # append-only trace of the journal events
-        ├── feed.jsonl         # live feed: runner output, bash output, raw backend stream
-        └── steps/<step>/attempt-001/
-            ├── output.log
-            └── command.txt    # the rendered command or prompt the attempt was given
+└── runs/<pipeline>/<run-id>/
+    ├── feed.jsonl         # live feed: runner output, bash output, raw backend stream
+    └── steps/<step>/attempt-001/
+        ├── output.log
+        └── command.txt        # the rendered command or prompt the attempt was given
 ```
+
+The run record itself is not on disk here: its snapshot, journal, `latest`
+selector, closure and lock are rows of the global runs database,
+`~/.lance-nuit/runs.sqlite` (`$LANCENUIT_DB` overrides the path, `$PIPELINE_HOME`
+moves the kit that holds it). The run directory keeps only the files above.
 
 `ctx.paths.artifactsDir`, `ctx.paths.reportsDir`, and
 `ctx.paths.decisionsDir` are the canonical paths. Steps and skills should use
@@ -61,8 +62,8 @@ present. Such a child has the same `artifacts/`, `reports/`, `decisions/`, and
 
 ## The run record and the deliverables
 
-The run record, `state.json` in the run directory, is the run's ledger, with
-`events.jsonl` as its trace: what each step did and how its last pass ended
+The run record, the snapshot in the `runs` table of the runs database, is the
+run's ledger, with the `run_events` journal as its trace: what each step did and how its last pass ended
 (done, failed, aborted, interrupted), its attempts and retries, the agent
 sessions it opened, and what it cost against the budget. The deliverables live
 beside it, in the work item: the artifacts in `artifacts/` and the stamps that
@@ -84,7 +85,7 @@ The two answer different questions
 `when` and a pending [rejection](human-control.md#reject-and-rework) come
 before these answers.
 
-`state.json` does not decide what remains to do for a step that declares
+The snapshot does not decide what remains to do for a step that declares
 `input` or `output`, orchestration nodes aside: they keep the authority of their
 status. It still holds everything only the run can know: spend, attempts,
 sessions and the way a pass ended. A pass that did not settle `done` left no
@@ -144,7 +145,7 @@ changes a stamp:
 - it deletes the stamp before the first spawn of every pass; if that fails, the
   step fails before any spawn;
 - it writes the stamp only once the pass settled `done`, and after that `done`
-  is saved in `state.json`. A runner that dies between the two leaves a `done`
+  is saved in the snapshot. A runner that dies between the two leaves a `done`
   step without a stamp, which only makes it run again; a stamp that cannot be
   written is reported as a warning, with the same effect;
 - a pass that failed, was aborted, was interrupted or stopped writes nothing,
@@ -176,8 +177,8 @@ awaiting a gate before upgrading.
 
 ## Run snapshots and resume
 
-`state.json` is the execution record, written as schema version 2 by one
-writer (`run/record/run-repository.ts`): step status, retries, sessions,
+The snapshot (`runs.state_json`) is the execution record, written as schema
+version 2 by one writer (`run/record/run-repository.ts`): step status, retries, sessions,
 profile attribution, usage/cost control data, every attempt of each step
 (`attempts`: number, kind, status, session, log path and its own figures), the
 child references of a composed node, and the run-level verdict, totals, and
@@ -248,12 +249,12 @@ Readers validate a snapshot against a runtime schema (`run/record/schema.ts`) th
 mirrors the `PersistedRun` interfaces. Unknown fields are kept, so a snapshot
 written by a later release stays readable, and fields an early release could
 omit (`retries`) are normalized on read. Discovery and reporting remain
-tolerant: a missing, corrupt, or incompatible file is reported as absent by
+tolerant: a missing, corrupt, or incompatible snapshot is reported as absent by
 `readRunSnapshot`, while `diagnoseRunSnapshot` names the reason for tools that
 want to display it. That tolerance does not authorize execution to create a new
 run when `latest` points at damaged state; the run selector fails and leaves the
-selector and old files unchanged. Inspect the named path and restore it, or use
-`--fresh` deliberately to create a separate run.
+flag and the stored row unchanged. Inspect the named run and restore it (for
+instance with `import-runs`), or use `--fresh` deliberately to create a separate run.
 
 A snapshot also records where and why the run stands where it does:
 
@@ -322,9 +323,9 @@ A snapshot also records where and why the run stands where it does:
 All of these are optional: a stop raised by an admission that describes nothing
 carries `stopped_reason` alone.
 
-Each attempt gets its own log; resuming never truncates `events.jsonl` or
+Each attempt gets its own log; resuming never truncates the journal or
 `feed.jsonl`. The
-`latest` symlink is reused only when its snapshot is resumable (`pending`,
+run flagged `is_latest` is reused only when its snapshot is resumable (`pending`,
 `running`, `failed`, or `aborted` work remains). A completed (`PASS`) run is not
 resumed; a run interrupted by SIGINT, stopped cleanly at a gate, or stopped by its
 budget is, since each keeps the work it had left to do. A run whose steps are all
@@ -341,10 +342,10 @@ never written again either, and `--run` on it fails the same way; a parent that
 re-enters a `PASS` child opens it read-only and settles its reference from the
 child's snapshot.
 
-A run directory is held by a single writer: `runner.lock` records the owning pid,
-and a dead holder is reclaimed automatically. Reclaiming a stale lock goes through
-the same protocol as the project-wide runner lock, so two runners that find the
-same dead holder cannot both take the directory. `--run <runId>` fails when another
+A run is held by a single writer: its `run_locks` row records the owning pid,
+and a dead holder is reclaimed automatically. The claim is one `IMMEDIATE`
+transaction, so two runners that find the same dead holder cannot both take the
+run. The project-wide `.lance-nuit/run/runner.lock` (checkout lock) stays a file. `--run <runId>` fails when another
 live runner holds the target, and so does an implicit resume of a resumable
 `latest`: it exits 1 with the holder pid and the options — wait and rerun, select
 another run with `--run <runId>`, or start a new one with `--fresh` — rather than
@@ -379,7 +380,7 @@ Two details of that lock file are worth knowing when reading one by hand:
   a readable regular file (a directory, a dangling symlink) is reported as an
   error instead of being treated as a free lock.
 
-The snapshot is written through a temporary file and rename, so an interruption
+The snapshot is written in one SQLite transaction, so an interruption
 leaves either the previous valid snapshot or a complete replacement. The event
 journal and attempt logs remain useful even if an agent process dies before its
 final result event.
@@ -388,7 +389,7 @@ If a normal invocation reports that the selected snapshot is unreadable or
 incompatible, it stops before taking a step. This protects shell commands and
 agent work from replay after a damaged write. `--run <run-id>` reports the same
 problem for an explicitly selected run; on this failure it does not repoint
-`latest`. After inspecting or restoring the old files, use `--fresh` when a new run is the
+`latest`. After inspecting or restoring the run, use `--fresh` when a new run is the
 intentional recovery action.
 
 ### Attempt closure
@@ -432,9 +433,9 @@ are the discriminators.
 
 ### Which record is authoritative
 
-`state.json` is the execution record: statuses, attempts and their numbering,
+The snapshot is the execution record: statuses, attempts and their numbering,
 sessions, spend, child references and the verdict are read from it alone.
-`events.jsonl` is a trace that no execution logic reads.
+The journal is a trace that no execution logic reads.
 
 ### Interruption windows
 
@@ -497,14 +498,14 @@ closed by the second.
 
 ## The event journal
 
-`events.jsonl` is append-only and holds the journal events below only: a trace
+The journal (`run_events`, one row per event, numbered by `seq`) is append-only and holds the journal events below only: a trace
 appended after the snapshot of each transition, read by displays and
 diagnostics, never by execution. The runner's own output events
 (`step.started`, `step.done`, `step.logs`, `runner-event`, …), the bash output
 and the raw stream of whatever backend was running go to `feed.jsonl` (its path
 is exported to child processes as `RUNNER_LIVE_FEED`), which the watcher pane
 and the dashboard's activity line read. A reader that took the raw backend
-stream from `events.jsonl` must read `feed.jsonl` instead.
+stream from the journal must read `feed.jsonl` instead.
 
 Reading is tolerant line by line and writing is strict. A reader classifies
 every line and discards none:
@@ -530,7 +531,7 @@ as `journal: unreadable` with the reason. `invalid` points at a producer or sche
 never a resume.
 
 An optional field of the wrong kind reads as **absent** instead of refusing the
-event, the same rule `pipeline-history/runs.jsonl` follows. Only the
+event, the same rule the import of the former `pipeline-history/runs.jsonl` follows. Only the
 fields a reader needs to act on decide validity: `stepId` and a positive integer
 `attempt` on the two attempt events, `parentNodeId` and `childRunId` on the
 composed-child events. A journal written by a later release, or one carrying a
@@ -564,14 +565,12 @@ kept and read on what it still says.
 ## Scan records
 
 A `--scan` dispatch is not a run: the parent owns no run directory, no
-`state.json`, and no `events.jsonl`. It leaves its own record instead, one JSON
-file per scan, next to the cross-run history:
+snapshot, and no journal. It leaves its own record instead, one row per scan in
+the `scans` table of the runs database (with one `scan_tickets` row per ticket),
+tagged with the scan's project and identified by
+`<start instant>-<pipeline>-<short id>`.
 
-```text
-.lance-nuit/pipeline-history/scans/<start instant>-<pipeline>-<short id>.json
-```
-
-The file holds the pipeline, the provider, the project, the queue, the effective
+The record holds the pipeline, the provider, the project, the queue, the effective
 `--limit`, every discovered ticket, and one state per ticket:
 
 | Ticket state | Meaning |
@@ -601,46 +600,41 @@ phase that stopped it. The two are independent, so read both:
 Writing the record is best effort, like statistics emission: a failure is
 reported once and the scan continues. The runner never reads the records back.
 
-There is no retention policy: `scans/` grows by one small file per scan, and
-`lancenuit clean --logs-only` does not touch it, as it touches nothing else
-under `pipeline-history/`. Delete old records by hand when the directory becomes
-inconvenient.
+There is no retention policy: the table grows by one small row per scan, and
+`lancenuit clean --logs-only` does not touch it. The records a former release
+wrote to `.lance-nuit/pipeline-history/scans/*.json` are imported by
+`lancenuit migrate-runs`.
 
 ## Statistics and retention
 
-At finalization the runner projects one entry per logical `runId` into:
+The history of the runs is the `runs` table of the global runs database
+(`runs.sqlite`, see [kit paths](kit-paths.md)): one row per run, written at every
+save of its snapshot. Beside the snapshot (`state_json`) each row keeps the
+figures a query sums without reading it, computed by `runMetrics` at each save:
+the run's `runSpend` (`cost_usd`, `cost_estimated` for an amount a rate table
+produced, `cost_unknown` for a floor), its tokens (`runUsage`) and its elapsed
+time (`duration_ms`). At finalization the runner stamps the git `branch` and
+`commit_sha` the run finished on; a probe that reads nothing keeps the stored
+value. This is best effort and cannot change the run outcome.
 
-```text
-.lance-nuit/pipeline-history/runs.jsonl
-```
+Runs recorded before the database, in `.lance-nuit/pipeline-history/runs.jsonl`,
+are imported by `lancenuit migrate-runs`. A line whose snapshot is gone becomes a
+`history_only` row: a minimal snapshot and the figures the line held, never
+resumable, but counted in every total. The runner no longer writes `runs.jsonl`.
 
-Resuming atomically replaces that run's line; nothing is mirrored per work item.
-Statistics emission is best effort and cannot change the run outcome.
-The projection includes status/outcome, phases, models, profiles, tokens, costs,
-commit/branch when available, a relative source run directory, and the parent
-`runId` when the run was nested. Its cost is the run's `runSpend` at that
-moment: `costUsd`, `costUnknown` for a floor, `costStatus: "partial"` for an
-amount a rate table produced.
+The history of a project is read in one place, `readHistoryRuns`
+(`run/stats/history-reader.ts`), by `lancenuit stats` and the dashboard's
+statistics page alike, so the two screens list the same runs at the same
+amounts. The dashboard reads every listed project in one query. A run with a
+full snapshot shows the status every reader shows (a dead runner's `RUNNING`
+run reads as interrupted); a `history_only` run keeps only what the import
+carried: no active time, no step statuses.
 
-The line is a copy, not the record: the snapshot is. It matters once the
-snapshot is gone — its run directory or work item deleted, or written in a
-snapshot format this release no longer reads — because the line is kept apart
-from the work items and outlives them. The history of a project is therefore
-read in one place, `readHistoryRuns` (`run/stats/history-runs.ts`), by
-`lancenuit stats` and the dashboard's statistics page alike: every run from its
-snapshot while it still reads, with its current `runSpend` — a resume or a
-death since the line was written included — and from its line otherwise; a run
-not projected yet (in flight, or its emission failed) is read from its snapshot
-alone. The two screens therefore list the same runs at the same amounts. A run
-read from its line keeps only what the line holds: no active time, no step
-statuses.
-
-A nested run gets its own line, but its usage is also folded into its parent's
-step: summing every line would count the same spend twice. `parentRunId` is what
+A nested run gets its own row, but its usage is also folded into its parent's
+step: summing every row would count the same spend twice. `parentRunId` is what
 separates the two, so a reader must keep root runs only. `lancenuit stats` does
 this by default and reports how many nested runs it left out; `--include-children`
-lists them when the breakdown itself is the point. A line written before that
-field existed carries no nesting information and is read as a root run.
+lists them when the breakdown itself is the point.
 
 Summarize the history across runs:
 
@@ -653,14 +647,15 @@ lancenuit stats --failures --limit 20
 
 The summary answers what a single run's state cannot: what a pipeline has cost,
 which phase keeps failing, and where the tokens go per profile. A run's cost is
-the one `readHistoryRuns` read: exact when the provider reported it, estimated
+the one its row records: exact when the provider reported it, estimated
 when the runner computed it from a rate table (`pipeline-history/pricing.json`
 included, applied when each attempt closed), and reported as unavailable rather
 than as zero when the run recorded no amount — a total mixing exact and
 estimated figures says how many runs were estimated, and how many were left out.
 `stats` prices nothing itself: a run the runner could not price stays unpriced,
-as it is on the dashboard. Tokens, phases and profiles come from the lines; a
-run not projected yet counts in the cost, not in those breakdowns.
+as it is on the dashboard. Tokens come from the row; the per-profile breakdown
+from the steps of the snapshot, a review counted with its step because the
+snapshot does not record the review's profile.
 
 Inspect current state and attempt logs with the wrapper:
 
@@ -672,7 +667,84 @@ lancenuit logs PROJ-28 --run <run-id>
 ```
 
 `lancenuit clean` requires `--logs-only`; it compresses/removes old per-attempt log
-files, preserves `state.json`, `events.jsonl`, snapshots, and central history, and
+files, preserves the runs database (snapshots, journal, history), and
 can retain failed, stopped and interrupted runs with `--keep-failed`. A snapshot
 without a verdict that no live process holds counts as interrupted, as it does on
 the dashboard.
+
+## Moving runs between machines
+
+The runs database never travels: a machine that ran pipelines elsewhere (the
+night VM) exports its runs as a JSON bundle, and the host imports it.
+
+```bash
+lancenuit export-runs --project /srv/project --out /tmp/runs-bundle.json
+lancenuit import-runs /tmp/runs-bundle.json --remap-project /srv/project=$HOME/night/run-42
+```
+
+`export-runs` writes every run of the projects named by `--project` (all
+projects without it), `history_only` rows included, each with its snapshot,
+journal, `latest` flag, log directory, origin, git branch and commit, closure
+and figures, plus the projects' scan records. `--since <ISO date>` keeps the
+runs updated since then. Without `--out` the bundle goes to stdout; the summary
+goes to stderr. A machine with no database exports an empty bundle without
+creating one.
+
+The bundle (`"format": "lance-nuit.runs-bundle"`, `"version": 1`) is untrusted
+input. `import-runs` refuses the whole file, before writing anything, when it is
+larger than 256 MiB, when a field is missing, unknown, or of the wrong type, when
+a run id, pipeline, scan id or work item is not a safe identifier, when a path is
+not a normalized absolute path, or when a snapshot is not one the runner reads.
+The figures of a run are recomputed from its snapshot rather than taken from the
+bundle.
+
+`--remap-project <from>=<to>` moves a project exported from another directory:
+the project root becomes `<to>`, the project name its basename, and the log
+directories and snapshot `cwd` under `<from>` move under `<to>`. A path that only
+shares a prefix with `<from>` is left alone.
+
+The import runs in one transaction and can be replayed:
+
+- a run is upserted only when the bundle's `updatedAt` is not older than the
+  stored one: a run the host updated since is skipped, with its journal;
+- journal events keep their `seq` and are inserted only when absent;
+- a scan record is replaced under its id;
+- a `history_only` run never replaces a full snapshot, and a full snapshot
+  always replaces a `history_only` row;
+- a run flagged `latest` in the bundle becomes the `latest` of its project,
+  work item and pipeline, unless the run holding that selection on the host was
+  updated more recently. A run the bundle does not flag never takes it.
+
+## Importing the former run files
+
+Releases before the runs database kept each run in files.
+`lancenuit migrate-runs` imports them once, and can be replayed without changing
+anything:
+
+```bash
+lancenuit migrate-runs --root ~/app --root ~/www --dry-run
+lancenuit migrate-runs --root ~/app --root ~/www
+```
+
+It looks for projects (directories holding `.lance-nuit/`, the user kit
+excepted, at most four levels below each `--root`, the current directory by
+default) and groups them by canonical project root, so a worktree's runs join
+its main clone's. For each project it reads:
+
+| File | Becomes |
+| --- | --- |
+| `<work item>/runs/<pipeline>/<run id>/state.json`, and the ticket-less `.lance-nuit/runs/` | a run, its figures computed by `runMetrics`; an unreadable snapshot is ignored |
+| `runs/<pipeline>/latest` | the run's `is_latest` flag, under the same rule as `import-runs` |
+| `closure.json` | the closure columns |
+| `events.jsonl` | the journal, `seq` numbering the lines that parse as an event |
+| `pipeline-history/runs.jsonl` | the branch and commit of each run; a run without a readable snapshot becomes a `history_only` row with a minimal snapshot and the figures of its last line |
+| `pipeline-history/scans/*.json` | scan records |
+| `~/.lance-nuit/run-origins/*.json` | the run's origin |
+
+Rows go through the same writer as `import-runs`: a run the database updated
+since is never regressed, it is reported as ignored instead. For each project the
+command prints the runs imported, the `history_only` rows, the ignored files
+with their reason, and the number of runs and total cost read from the files
+beside the same totals read back from the database. `--dry-run` imports inside
+a transaction it rolls back, so the report is exact and nothing is written. The
+files are neither modified nor deleted.

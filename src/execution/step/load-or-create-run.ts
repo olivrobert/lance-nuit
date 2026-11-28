@@ -8,10 +8,8 @@
 // It lives with the step loop because a composed child opens its run here too:
 // from `boot/`, execution would have to reach back into startup.
 
-import { DEFAULT_SPEC_PATH } from "../../shared/env/tickets.js";
-import { agentBackendRegistryOf, type PipelineContext, workItemRegistryOf } from "../../shared/language/context.js";
-import type { ForkSource, InvocationSelection, RunEventStore, RunLogStore, RunStateStore } from "../../run/index.js";
 import { buildPipelineContext, isStamped, loadPipelineDefinition, type Pipeline } from "../../definition/index.js";
+import type { ForkSource, InvocationSelection, RunEventStore, RunLogStore, RunStateStore } from "../../run/index.js";
 import {
   forkRun,
   isSettledStatus,
@@ -20,6 +18,8 @@ import {
   type RunScope,
   type StrictSnapshotRead,
 } from "../../run/index.js";
+import { DEFAULT_SPEC_PATH } from "../../shared/env/tickets.js";
+import { agentBackendRegistryOf, type PipelineContext, workItemRegistryOf } from "../../shared/language/context.js";
 import { describeStale, stampKey, stepFreshness } from "../../work-items/index.js";
 
 export interface LoadOrCreateRunOptions extends RunScope {
@@ -130,7 +130,7 @@ export async function loadOrCreateRun(options: LoadOrCreateRunOptions): Promise<
       context: buildContext,
       location,
       scope,
-      sourceDir: forkSource.dir,
+      sourceRunId: forkSource.runId,
       startAt,
     });
   }

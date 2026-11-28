@@ -1,7 +1,8 @@
-// stats-core — single source for the run-stats schema, its token arithmetic,
-// and the labels the history readers print.
+// stats-core — the shape of a line of the former pipeline-history/runs.jsonl
+// (read by its import), the token arithmetic, and the labels the history
+// readers print.
 //
-// Shape of an entry in the central pipeline-history/runs.jsonl projection:
+// Shape of a line:
 //   { runId, pipeline, ticket, ticketDir, sessionId, startedAt, endedAt,
 //     status, failPhase, phases: { <phase>: { agents, fixLoops, tokens } },
 //     totals: { in, out, cacheRead, cacheWrite }, models: { <model-id>: tokens },

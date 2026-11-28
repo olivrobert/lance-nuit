@@ -1,81 +1,77 @@
 //
 // Select a resumed run when `latest` is not enough.
 //
-// By default resolveRunDir resumes `latest` only when resumeDecision allows it.
+// By default the opening resumes `latest` only when resumeDecision allows it.
 // Manually interrupted runs (SIGINT → ABORTED) now resume by default; only runs
 // whose outcome opted out (`resumable: false`, including snapshots aborted before
 // that policy) are discarded and silently start over.
 //
 // This module explains what was discarded and lets users select it with
-// `--run <runId>`. It sits above run-storage because it validates run identity;
-// moving it into run-storage would create a cycle with FileRunStateStore.
+// `--run <runId>`, and selects the run `--start-at` forks.
 
 import { join } from "node:path";
-import { errorMessage } from "../../shared/lib/errors.js";
-import { createRunRef } from "../storage-ports.js";
 import type { PipelineContext } from "../../shared/language/context.js";
+import { errorMessage } from "../../shared/lib/errors.js";
 import type { PersistedRun } from "../persisted.js";
 import type { DeepReadonly } from "../run.js";
+import { createRunRef } from "../storage-ports.js";
 import { remainingWork, resumeDecision } from "./run-predicates.js";
+import { describeRunSnapshotProblem, type InvalidRunSnapshotDiagnostic } from "./run-snapshot.js";
 import { isFinishedStatus } from "./run-status.js";
-import { readListedRun } from "./run-read.js";
-import { describeRunSnapshotProblem, readRunSnapshotDiagnostic } from "./run-snapshot.js";
 import {
-  claimRunDir,
+  claimRun,
+  markLatestRun,
   pipelineRunsDir,
-  pointLatestTo,
-  releaseRunDir,
-  resolveLatestRunSnapshot,
+  releaseRun,
+  resolveLatestRun,
   runLockHolder,
+  runStoreAt,
   runsLocationOf,
-  STATE_FILE,
 } from "./stores/run-storage.js";
+import { type StoredRun, storedRunLabel } from "./stores/sqlite-run-store.js";
 
 export interface ExplicitRunSelection {
   dir: string;
   strictSnapshot: {
-    path: string;
     releaseRunLock: boolean;
     expectedIdentity: { runId: string; pipeline: string; ticket?: string };
   };
-  /** Update `latest` only after boot has re-read the selected snapshot. */
+  /** Make the run `latest` only after boot has re-read the selected snapshot. */
   commit(): void;
   /** Used if boot stops before the selected run becomes live. */
   release(): void;
 }
 
-function explicitSnapshotError(
-  diagnostic: Exclude<ReturnType<typeof readRunSnapshotDiagnostic>, { kind: "valid" }>,
-): Error {
+function explicitSnapshotError(diagnostic: InvalidRunSnapshotDiagnostic): Error {
   return new Error(
     `--run: ${diagnostic.kind === "absent" ? "run not found; " : ""}selected snapshot ${diagnostic.path} ` +
       `${describeRunSnapshotProblem(diagnostic)}. ` +
-      `Inspect or restore the run files, or use --fresh to start a new run.`,
+      `Inspect or restore the run, or use --fresh to start a new run.`,
   );
 }
 
-/** The snapshot `--run` names, its identity checked. The store validates the
- *  identity via `createRunRef` instead of sanitizing it. */
+/** The run `--run` names, its identity checked. The identity is validated via
+ *  `createRunRef` instead of sanitized. */
 function readNamedRun(
-  pipelineDir: string,
   pipelineName: string,
   ticket: string | undefined,
   runId: string,
-): { runDir: string; path: string; snapshot: PersistedRun } {
-  let ref: ReturnType<typeof createRunRef>;
+  context?: PipelineContext,
+): StoredRun {
   try {
-    ref = createRunRef({ runId, pipeline: pipelineName, ticket });
+    createRunRef({ runId, pipeline: pipelineName, ticket });
   } catch (error) {
-    // `../other-pipeline/xxx` stops here: createRunRef rejects non-logical run IDs,
-    // whereas basename() would silently discard the traversal.
+    // `../other-pipeline/xxx` stops here: createRunRef rejects non-logical run IDs.
     throw new Error(`--run: invalid run identity "${runId}" — ${errorMessage(error)}`, { cause: error });
   }
-  const runDir = join(pipelineDir, ref.runId);
-  const diagnostic = readRunSnapshotDiagnostic(join(runDir, STATE_FILE));
-  if (diagnostic.kind !== "valid") {
-    throw explicitSnapshotError(diagnostic);
+  const store = runStoreAt(runsLocationOf(context));
+  const read = store.readStored(runId);
+  // A run of another project is not one this invocation can name.
+  if (read.kind === "valid" && read.run.projectRoot !== store.projectRoot) {
+    throw explicitSnapshotError({ kind: "absent", path: storedRunLabel(runId) });
   }
-  const snapshot = diagnostic.snapshot;
+  if (read.kind !== "valid") throw explicitSnapshotError(read);
+  const snapshot = read.run.state;
   const identity = [
     ["runId", snapshot.runId, runId],
     ["pipeline", snapshot.pipeline, pipelineName],
@@ -87,12 +83,16 @@ function readNamedRun(
   if (mismatches.length > 0) {
     throw new Error(`--run: snapshot identity mismatch for "${runId}": ${mismatches.join(", ")}`);
   }
-  return { runDir, path: diagnostic.path, snapshot };
+  return read.run;
+}
+
+function logDirOf(stored: StoredRun, pipelineName: string, ticket: string | undefined, context?: PipelineContext) {
+  return stored.logDir || join(pipelineRunsDir(pipelineName, ticket, context), stored.runId);
 }
 
 /**
- * Directory for the run selected by `--run`. Validation is strict: resuming the
- * wrong run costs more than failing immediately.
+ * The run selected by `--run`. Validation is strict: resuming the wrong run
+ * costs more than failing immediately.
  *
  * Naming a run is the decision, so this path does not consult `resumeDecision`:
  * a run whose outcome opted out of automatic resume is still accepted. It only
@@ -107,51 +107,40 @@ export function selectExplicitRun(
   runId: string,
   context?: PipelineContext,
 ): ExplicitRunSelection {
-  const pipelineDir = pipelineRunsDir(pipelineName, ticket, context);
-  const { runDir, path, snapshot } = readNamedRun(pipelineDir, pipelineName, ticket, runId);
-  // What is left to do is read as every reader reads it: a runner that died
-  // after the journal recorded a step finished left that step done.
-  const { state } = readListedRun({ state: snapshot, runDir }, runsLocationOf(context));
-  const remaining = remainingWork(state);
+  const stored = readNamedRun(pipelineName, ticket, runId, context);
+  const remaining = remainingWork(stored.state);
   if (remaining.steps.length === 0 && !remaining.verdictOwed) {
     throw new Error(`--run: run "${runId}" has no remaining step to execute — nothing to resume.`);
   }
 
   // An explicit resume is still a resume: it must take the same single-writer
-  // lock as `latest` adoption, or two runners interleave snapshots and journal
-  // entries in the same directory.
-  const claim = claimRunDir(runDir);
+  // lock as `latest` adoption, or two runners interleave snapshots and journal entries.
+  const claim = claimRun(runId);
   if (!claim.ok) {
-    // An unusable lock path is not something to wait for: say what is wrong with
-    // it instead of describing a writer that does not exist.
-    if (claim.reason === "unusable") {
-      throw new Error(`--run: the lock of run "${runId}" cannot be used. ${claim.detail}`);
-    }
-    const holder = runLockHolder(runDir);
     throw new Error(
-      `--run: run "${runId}" is already held by another runner process${holder ? ` (pid ${holder})` : ""}.` +
+      `--run: run "${runId}" is already held by another runner process (pid ${claim.holder}).` +
         ` Wait for it to finish, or resume a different run.`,
     );
   }
   return {
-    dir: runDir,
+    dir: logDirOf(stored, pipelineName, ticket, context),
     strictSnapshot: {
-      path,
       releaseRunLock: claim.acquired,
       expectedIdentity: { runId, pipeline: pipelineName, ticket },
     },
-    // Without repointing, latest would still select the discarded run and the
-    // next invocation without --run would start over. Commit after boot's final
-    // read so a snapshot that disappears in that window cannot move `latest`.
-    commit: () => pointLatestTo(pipelineDir, runDir),
+    // Without it, latest would still select the discarded run and the next
+    // invocation without --run would start over. Committed after boot's final
+    // read so a run that disappears in that window cannot become `latest`.
+    commit: () => markLatestRun(runId),
     release: () => {
-      if (claim.acquired) releaseRunDir(runDir);
+      if (claim.acquired) releaseRun(runId);
     },
   };
 }
 
 /** The run `--start-at` forks, read before anything is written. */
 export interface ForkSource {
+  runId: string;
   dir: string;
   snapshot: DeepReadonly<PersistedRun>;
 }
@@ -169,37 +158,35 @@ export function selectForkSource(
   runId: string | undefined,
   context?: PipelineContext,
 ): ForkSource {
-  const pipelineDir = pipelineRunsDir(pipelineName, ticket, context);
-  const latest = resolveLatestRunSnapshot(pipelineName, ticket, context);
-  let source: ForkSource;
+  const latest = resolveLatestRun(pipelineName, ticket, context);
+  let stored: StoredRun;
   if (runId === undefined) {
     if (!latest) {
       throw new Error(`--start-at: pipeline "${pipelineName}" has no run to fork. Run it first.`);
     }
-    source = { dir: latest.runDir, snapshot: latest.snapshot };
+    stored = latest;
   } else {
-    const named = readNamedRun(pipelineDir, pipelineName, ticket, runId);
-    source = { dir: named.runDir, snapshot: named.snapshot };
-    if (latest && latest.snapshot.runId !== runId && !isFinishedStatus(latest.snapshot.status)) {
+    stored = readNamedRun(pipelineName, ticket, runId, context);
+    if (latest && latest.runId !== runId && !isFinishedStatus(latest.state.status)) {
       throw new Error(
-        `--start-at: run ${latest.snapshot.runId} is the latest run of "${pipelineName}" and is unfinished. ` +
+        `--start-at: run ${latest.runId} is the latest run of "${pipelineName}" and is unfinished. ` +
           `Fork it (--start-at without --run) or finish it before forking ${runId}.`,
       );
     }
   }
-  if (source.snapshot.parentRunId !== undefined) {
+  if (stored.state.parentRunId !== undefined) {
     throw new Error(
-      `--start-at: run ${source.snapshot.runId} is composed by run ${source.snapshot.parentRunId}: fork the parent run instead.`,
+      `--start-at: run ${stored.runId} is composed by run ${stored.state.parentRunId}: fork the parent run instead.`,
     );
   }
-  const holder = runLockHolder(source.dir);
+  const holder = runLockHolder(stored.runId);
   if (holder !== null) {
     throw new Error(
-      `--start-at: run ${source.snapshot.runId} is held by another runner process (pid ${holder}). ` +
+      `--start-at: run ${stored.runId} is held by another runner process (pid ${holder}). ` +
         `Wait for it to finish, then fork it.`,
     );
   }
-  return source;
+  return { runId: stored.runId, dir: logDirOf(stored, pipelineName, ticket, context), snapshot: stored.state };
 }
 
 /** Convenience wrapper for callers that need only the selected directory.
@@ -217,7 +204,7 @@ export function resolveExplicitRunDir(
 
 /**
  * Warn when latest has unfinished work but resume policy discards it. The verdict
- * comes from the same resumeDecision used by resolveRunDir, so the message cannot
+ * comes from the same resumeDecision the opening uses, so the message cannot
  * contradict the actual decision.
  */
 export function discardedResumeNotice(
@@ -225,9 +212,9 @@ export function discardedResumeNotice(
   ticket: string | undefined,
   context?: PipelineContext,
 ): string | undefined {
-  const latest = resolveLatestRunSnapshot(pipelineName, ticket, context);
+  const latest = resolveLatestRun(pipelineName, ticket, context);
   if (!latest) return undefined;
-  const snapshot = readListedRun({ state: latest.snapshot, runDir: latest.runDir }, runsLocationOf(context)).state;
+  const snapshot = latest.state;
   const decision = resumeDecision(snapshot);
   if (decision.resume) return undefined;
 

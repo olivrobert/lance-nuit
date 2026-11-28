@@ -9,7 +9,6 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
-  readlinkSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -131,15 +130,19 @@ function writePipeline() {
   );
 }
 
-function statePath(result) {
-  const runRoot = join(repo, ".lance-nuit", "work-items", ticket, "runs", pipelineName);
-  const latest = join(runRoot, "latest");
-  assert(
-    existsSync(latest),
-    [`latest is missing: ${latest}`, result?.stdout?.trim(), result?.stderr?.trim()].filter(Boolean).join("\n"),
+/** The latest run of the smoke pipeline, read through the public `export-runs` bundle. */
+function latestRun(env, result) {
+  const exported = runCaptured(runnerBin, ["export-runs", "--project", repo], { cwd: repo, env });
+  assert(exported.status === 0, `export-runs failed (${exported.status})\n${exported.stdout}\n${exported.stderr}`);
+  const bundle = JSON.parse(exported.stdout);
+  const latest = bundle.runs.find(
+    (run) => run.isLatest && run.state.pipeline === pipelineName && run.state.ticket === ticket,
   );
-  const runId = readlinkSync(latest);
-  return join(runRoot, runId, "state.json");
+  assert(
+    latest !== undefined,
+    ["no latest run in the runs database", result?.stdout?.trim(), result?.stderr?.trim()].filter(Boolean).join("\n"),
+  );
+  return latest;
 }
 
 /**
@@ -166,9 +169,8 @@ function invokeRunner(env) {
   });
 }
 
-function assertState(path, expectedStatus, expectedSteps) {
-  assert(existsSync(path), `snapshot is missing: ${path}`);
-  const state = JSON.parse(readFileSync(path, "utf8"));
+function assertState(run, expectedStatus, expectedSteps) {
+  const { state } = run;
   assert(state.schemaVersion === 2, `expected schemaVersion 2, got ${state.schemaVersion}`);
   assert(state.status === expectedStatus, `expected run status ${expectedStatus}, got ${state.status}`);
   const statuses = Object.fromEntries(state.steps.map((step) => [step.id, step.status]));
@@ -197,12 +199,13 @@ function main() {
     SMOKE_ALLOW_SECOND: allowSecond,
     PIPELINE_HOME: join(tempRoot, "empty-pipeline-home"),
   };
+  delete env.LANCENUIT_DB;
 
   const first = invokeRunner(env);
   assert(first.status !== 0, "the first run should fail at the second shell step");
-  const firstStatePath = statePath(first);
-  const firstState = assertState(firstStatePath, "FAIL", { first: "done", second: "failed" });
-  const firstRunDir = join(firstStatePath, "..");
+  const firstRun = latestRun(env, first);
+  const firstState = assertState(firstRun, "FAIL", { first: "done", second: "failed" });
+  const firstRunDir = firstRun.logDir;
   const failedOutput = readFileSync(join(firstRunDir, "steps", "second", "attempt-001", "output.log"), "utf8");
   assert(
     failedOutput.includes("second-step blocked"),
@@ -214,7 +217,7 @@ function main() {
   writeFileSync(allowSecond, "ok\n");
   const second = invokeRunner(env);
   assert(second.status === 0, `resume should pass (status ${second.status})\n${second.stdout}\n${second.stderr}`);
-  const secondState = assertState(firstStatePath, "PASS", { first: "done", second: "done" });
+  const secondState = assertState(latestRun(env, second), "PASS", { first: "done", second: "done" });
   const finalCounter = readFileSync(counterFile, "utf8");
   assert(
     finalCounter === "first-step\nsecond-step\n",

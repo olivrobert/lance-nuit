@@ -3,22 +3,23 @@
 // that counts what the source spent.
 
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
-import { buildPipelineContext } from "../../definition/pipeline/context.js";
+import { forgetRun, readRunJson, readRunRowOf, readRunState, seedRun } from "../../../tests/runs-db.ts";
 import { loadPipelineDefinition } from "../../definition/index.js";
+import { buildPipelineContext } from "../../definition/pipeline/context.js";
+import { withRunsDb } from "../../run/db/index.js";
+import type { PersistedRun } from "../../run/persisted.js";
 import { openAttempt } from "../../run/record/attempt-lifecycle.js";
 import { openRunLedger, runSpend } from "../../run/record/cost-accounting.js";
 import { type Run, writable } from "../../run/record/run.js";
 import { readRunEvents } from "../../run/record/run-journal.js";
 import { saveRun } from "../../run/record/run-repository.js";
 import { selectForkSource } from "../../run/record/run-selection.js";
-import { readRunSnapshot } from "../../run/record/run-snapshot.js";
 import { finalizeRun, updateStep } from "../../run/record/run-transitions.js";
-import { releaseRunDir, resolveRunDir } from "../../run/record/stores/run-storage.js";
-import { projectRunStatsEntry } from "../../run/stats/run-stats-projector.js";
+import { releaseRun, runStore } from "../../run/record/stores/run-storage.js";
 import type { PipelineContext } from "../../shared/language/context.js";
 import { sha256Text } from "../../work-items/store/hash.js";
 import { commitPass } from "../../work-items/store/step-lock.js";
@@ -59,13 +60,22 @@ interface Fixture {
   source: Run;
 }
 
+/** Give back the lock of the run whose logs live in `dir`. */
+const releaseRunDir = (dir: string) => releaseRun(basename(dir));
+
+/** A composed run of the fixture's project, stored as an earlier runner left it. */
+function storeChild(fixture: Fixture, childDir: string, state: Record<string, unknown>): void {
+  forgetRun(String(state.runId));
+  seedRun(state as unknown as PersistedRun, { cwd: fixture.root, logDir: childDir });
+}
+
 /** A source run whose first steps are done and paid for, its lock released. */
 async function sourceRun(ticket: string, done: string[], maxCost?: number, aOptions?: string): Promise<Fixture> {
   const root = mkdtempSync(join(tmpdir(), "fork-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket });
   const path = pipelineFile(root, maxCost, aOptions);
-  const dir = resolveRunDir("p", ticket, undefined, true, ctx);
-  const opened = await loadOrCreateRun({ pipelinePath: path, ticket, runDir: dir, context: ctx, worktree: false });
+  const opened = await loadOrCreateRun({ pipelinePath: path, ticket, fresh: true, context: ctx, worktree: false });
+  const dir = opened.run.run_dir;
   const source = writable(opened.run);
   for (const step of source.steps.filter((candidate) => done.includes(candidate.id))) {
     step.control = { duration_ms: 1, total_cost_usd: 1 };
@@ -139,8 +149,9 @@ test("fork: the new run follows §5.2 step 5 field by field, and becomes latest 
     expect(blank.session).toBeUndefined();
     expect(blank.control).toBeUndefined();
   }
-  expect(readlinkSync(join(dirname(fixture.dir), "latest"))).toBe(forked.runId!);
-  expect(readRunSnapshot(join(forked.run_dir, "state.json"))).toMatchObject({ forkedFrom: fixture.source.runId });
+  expect(readRunRowOf(forked.runId!)?.isLatest).toBe(true);
+  expect(readRunRowOf(fixture.source.runId!)?.isLatest).toBe(false);
+  expect(readRunState(forked.run_dir)).toMatchObject({ forkedFrom: fixture.source.runId });
   expect(readRunEvents(forked.run_dir).map((event) => event.type)).toContain("run.forked");
 });
 
@@ -148,9 +159,9 @@ test("fork: a PASS source keeps its bytes; an unfinished one is superseded with 
   const passed = await sourceRun("T-F1a", ["a", "b", "c"]);
   finalizeRun(passed.source, { failed: false, stopped: false, setAside: [] } as never);
   releaseRunDir(passed.dir);
-  const passedBytes = readFileSync(join(passed.dir, "state.json"), "utf8");
+  const passedBytes = readRunRowOf(passed.dir)?.stateJson;
   await fork(passed, "c");
-  expect(readFileSync(join(passed.dir, "state.json"), "utf8")).toBe(passedBytes);
+  expect(readRunRowOf(passed.dir)?.stateJson).toBe(passedBytes);
 
   const crashed = await sourceRun("T-F1b", ["a"]);
   const step = crashed.source.steps[1]!;
@@ -159,11 +170,11 @@ test("fork: a PASS source keeps its bytes; an unfinished one is superseded with 
   step.attempts.at(-1)!.control = { duration_ms: 1, total_cost_usd: 0.5 };
   saveRun(crashed.source);
   releaseRunDir(crashed.dir);
-  const before = readRunSnapshot(join(crashed.dir, "state.json"))!;
+  const before = readRunState(crashed.dir)!;
 
   const forked = await fork(crashed, "b");
 
-  const after = readRunSnapshot(join(crashed.dir, "state.json"))!;
+  const after = readRunState(crashed.dir)!;
   expect(after).toMatchObject({ status: "SUPERSEDED", supersededBy: forked.runId });
   expect(after.steps[1]!.attempts![0]).toMatchObject({ status: "failed", interrupted: true });
   const unchanged = (snapshot: typeof before) => ({
@@ -186,10 +197,7 @@ test("fork: the supersession cascades to the unfinished runs the source composed
   const childDir = join(dirname(dirname(fixture.dir)), "child", "child-run");
   mkdirSync(childDir, { recursive: true });
   const child = { schemaVersion: 2, runId: "child-run", name: "child", pipeline: "child", ticket: "T-cascade" };
-  writeFileSync(
-    join(childDir, "state.json"),
-    JSON.stringify({ ...child, status: "FAIL", parentRunId: fixture.source.runId, steps: [] }),
-  );
+  storeChild(fixture, childDir, { ...child, status: "FAIL", parentRunId: fixture.source.runId, steps: [] });
   fixture.source.steps[2]!.orchestration = {
     kind: "runPipeline",
     children: [
@@ -209,10 +217,62 @@ test("fork: the supersession cascades to the unfinished runs the source composed
 
   const forked = await fork(fixture, "b");
 
-  expect(readRunSnapshot(join(childDir, "state.json"))).toMatchObject({
+  expect(readRunState(childDir)).toMatchObject({
     status: "SUPERSEDED",
     supersededBy: forked.runId,
   });
+});
+
+test("fork: one transaction — a failure while superseding leaves neither a fork nor a superseded source", async () => {
+  const fixture = await sourceRun("T-atomic", ["a"]);
+  const childId = `child-${basename(fixture.root)}`;
+  const childDir = join(dirname(dirname(fixture.dir)), "child", childId);
+  storeChild(fixture, childDir, {
+    schemaVersion: 2,
+    runId: childId,
+    name: "child",
+    pipeline: "child",
+    ticket: "T-atomic",
+    status: "FAIL",
+    parentRunId: fixture.source.runId,
+    steps: [],
+  });
+  fixture.source.steps[2]!.orchestration = {
+    kind: "runPipeline",
+    children: [
+      {
+        key: "main",
+        kind: "main",
+        pipeline: "child",
+        ticket: "T-atomic",
+        runId: childId,
+        status: "failed",
+        accountedCostUsd: 0,
+      },
+    ],
+  };
+  saveRun(fixture.source);
+  releaseRunDir(fixture.dir);
+  const trigger = `fail_${childId.replaceAll(/\W/g, "_")}`;
+  withRunsDb({}, (db) =>
+    db.exec(
+      `CREATE TRIGGER ${trigger} BEFORE UPDATE ON runs WHEN NEW.run_id = '${childId}'
+       BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+    ),
+  );
+  try {
+    await expect(fork(fixture, "b")).rejects.toThrow("disk full");
+  } finally {
+    withRunsDb({}, (db) => db.exec(`DROP TRIGGER ${trigger}`));
+  }
+
+  expect(readRunState(fixture.dir)?.status).toBe("RUNNING");
+  expect(readRunRowOf(fixture.dir)?.isLatest).toBe(true);
+  expect(readRunState(childDir)?.status).toBe("FAIL");
+  const stored = runStore({ context: fixture.ctx }).listStored({ includeHistoryOnly: true });
+  expect(stored.map((run) => run.runId).sort()).toEqual([childId, fixture.source.runId!].sort());
+  // The source lock the fork took is given back: the source is still resumable.
+  expect(selectForkSource("p", "T-atomic", undefined, fixture.ctx).runId).toBe(fixture.source.runId!);
 });
 
 test("fork: a child still out when the source died hands down the spend its node never received", async () => {
@@ -220,25 +280,22 @@ test("fork: a child still out when the source died hands down the spend its node
   const childDir = join(dirname(dirname(fixture.dir)), "child", "child-run");
   mkdirSync(childDir, { recursive: true });
   const child = { schemaVersion: 2, runId: "child-run", name: "child", pipeline: "child", ticket: "T-child-out" };
-  writeFileSync(
-    join(childDir, "state.json"),
-    JSON.stringify({
-      ...child,
-      status: "RUNNING",
-      parentRunId: fixture.source.runId,
-      steps: [
-        { id: "x", status: "done", retries: 0, control: { duration_ms: 1, total_cost_usd: 8 } },
-        {
-          id: "y",
-          status: "running",
-          retries: 0,
-          attempts: [
-            { attempt: 1, kind: "step", status: "running", started_at: "2026-01-01T00:00:00.000Z", log_path: "y.log" },
-          ],
-        },
-      ],
-    }),
-  );
+  storeChild(fixture, childDir, {
+    ...child,
+    status: "RUNNING",
+    parentRunId: fixture.source.runId,
+    steps: [
+      { id: "x", status: "done", retries: 0, control: { duration_ms: 1, total_cost_usd: 8 } },
+      {
+        id: "y",
+        status: "running",
+        retries: 0,
+        attempts: [
+          { attempt: 1, kind: "step", status: "running", started_at: "2026-01-01T00:00:00.000Z", log_path: "y.log" },
+        ],
+      },
+    ],
+  });
   const node = fixture.source.steps[1]!;
   updateStep(fixture.source, node, "running");
   node.orchestration = {
@@ -277,7 +334,7 @@ test("fork: the ledger counts the inherited spend, stops at the first gate when 
   const outcome = await executeRunSteps(forked, { resuming: true }, deps, fixture.ctx);
   expect(outcome.budgetExceeded).toBe(true);
   expect(spawned).toEqual([]);
-  expect(projectRunStatsEntry(forked).costUsd ?? 0).toBe(0);
+  expect(runSpend(forked).usd ?? 0).toBe(0);
 });
 
 test("fork pre-check: every offending step before the start is listed, and nothing is written (F4)", async () => {
@@ -336,7 +393,7 @@ test("fork source: no run, a composed child, and an older run behind an unfinish
 
   const held = await sourceRun("T-held", ["a"]);
   // `process.ppid` is alive and is not us: the shape of a second runner.
-  writeFileSync(join(held.dir, "runner.lock"), String(process.ppid));
+  seedRun(readRunJson(held.dir), { cwd: held.root, logDir: held.dir, lock: { pid: process.ppid } });
   expect(() => selectForkSource("p", "T-held", undefined, held.ctx)).toThrow(/held by another runner process/);
 
   const fixture = await sourceRun("T-src", ["a"]);

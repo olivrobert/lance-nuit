@@ -1,11 +1,22 @@
 // Fixture builder shared by the read-model tests: a disposable kit home, a
-// project tree, and work items whose runs are written exactly as the runner
-// writes them (`runs/<pipeline>/<runId>/state.json` plus the `latest` link).
+// project tree, and work items whose runs are stored exactly as the runner
+// stores them (a row of the runs database, `latest` and lock included, and its
+// log directory `runs/<pipeline>/<runId>/` on disk).
 
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { forgetRun, readRunRowOf, seedRun } from "../../../tests/runs-db.js";
+import {
+  appendRunEventRows,
+  claimRunLock,
+  type RunRowClosure,
+  readRunRowByLogDir,
+  setRunClosure,
+  setRunGitInfo,
+  withRunsDb,
+} from "../../run/db/index.js";
 import type { PersistedRun } from "../../run/index.js";
 
 export const SPEC_PATH = ".lance-nuit/work-items";
@@ -71,12 +82,14 @@ export interface RunFixture extends Partial<PersistedRun> {
   runId: string;
 }
 
-/** Write one run and point `latest` at it. Writing two runs for the same
- *  pipeline moves the link, exactly as a resume or a `--fresh` run does. */
+/** Store one run as its pipeline's `latest` and create its log directory, which
+ *  is returned. Writing two runs for the same pipeline moves `latest`, exactly
+ *  as a resume or a `--fresh` run does. */
 export function writeRun(root: string, ticket: string, pipeline: string, run: RunFixture): string {
-  const pipelineDir = join(workItemDir(root, ticket), "runs", pipeline);
-  const runDir = join(pipelineDir, run.runId);
-  mkdirSync(runDir, { recursive: true });
+  const runDir = join(workItemDir(root, ticket), "runs", pipeline, run.runId);
+  // A run id is a key of the database the whole suite shares: a fixed id an
+  // earlier test stored elsewhere would bring its journal and lock along.
+  if (readRunRowOf(run.runId)?.logDir !== runDir) forgetRun(run.runId);
   const state: PersistedRun = {
     schemaVersion: 2,
     name: pipeline,
@@ -85,11 +98,12 @@ export function writeRun(root: string, ticket: string, pipeline: string, run: Ru
     steps: [],
     ...run,
   };
-  writeJson(join(runDir, "state.json"), state);
-  const link = join(pipelineDir, "latest");
-  rmSync(link, { force: true });
-  symlinkSync(run.runId, link);
+  seedRun(state, { cwd: root, specPath: SPEC_PATH, logDir: runDir, latest: true });
   return runDir;
+}
+
+function runIdAt(runDir: string): string {
+  return withRunsDb({}, (db) => readRunRowByLogDir(db, runDir))?.runId ?? basename(runDir);
 }
 
 export function writeArtifact(root: string, ticket: string, name: string, body: string): void {
@@ -105,10 +119,15 @@ export function writeWorkItemFile(root: string, ticket: string, relativePath: st
   return path;
 }
 
-/** The run journal, one JSON object per line, as the runner appends it. */
+/** Append to the journal of the run stored at `runDir`, as the runner does. */
 export function writeRunEvents(runDir: string, events: Record<string, unknown>[]): void {
-  mkdirSync(runDir, { recursive: true });
-  writeFileSync(join(runDir, "events.jsonl"), `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+  const runId = runIdAt(runDir);
+  const rows = events.map((event) => ({
+    ts: String(event.ts ?? ""),
+    type: String(event.type),
+    payloadJson: JSON.stringify(event),
+  }));
+  withRunsDb({}, (db) => appendRunEventRows(db, runId, rows));
 }
 
 /** The live feed, `feed.jsonl`, one JSON object per line. */
@@ -121,11 +140,24 @@ export function writeRunFeed(runDir: string, events: Record<string, unknown>[]):
  *  kernel recycles its pid for an unrelated process. */
 export const DEAD_PID = 2147483646;
 
-/** `runner.lock` as the runner claims it, pid only so liveness is a pid probe.
- *  A live holder must be `process.ppid`: the runner reads its own pid as "ours"
- *  and never as a foreign holder. */
+/** The lock of the run stored at `runDir`, held by `pid` with no start token so
+ *  liveness is a pid probe. A live holder must be `process.ppid`: the runner
+ *  reads its own pid as "ours" and never as a foreign holder. */
 export function writeRunLock(runDir: string, pid: number): void {
-  writeJson(join(runDir, "runner.lock"), { pid });
+  const runId = runIdAt(runDir);
+  withRunsDb({}, (db) => claimRunLock(db, runId, { pid, pidStart: null, nonce: `test-${pid}` }, () => false));
+}
+
+/** A human closure of the run stored at `runDir`, as `lancenuit close` records it. */
+export function writeRunClosure(runDir: string, closure: RunRowClosure): void {
+  const runId = runIdAt(runDir);
+  withRunsDb({}, (db) => setRunClosure(db, runId, closure));
+}
+
+/** The branch the run stored at `runDir` finished on, as the runner records it. */
+export function writeRunBranch(runDir: string, branch: string): void {
+  const runId = runIdAt(runDir);
+  withRunsDb({}, (db) => setRunGitInfo(db, runId, { branch }));
 }
 
 /** An approval decision locked to `body`; pass the body the artifact had when it
@@ -150,11 +182,4 @@ export function writeDecision(
     decidedBy: "Olivier",
     ...(rejection ?? {}),
   });
-}
-
-/** One line of the central history, reduced to the fields the read model uses. */
-export function writeHistory(root: string, entries: Record<string, unknown>[]): void {
-  const path = join(root, ".lance-nuit", "pipeline-history", "runs.jsonl");
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
 }

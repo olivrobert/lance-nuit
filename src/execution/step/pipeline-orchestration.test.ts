@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { readRunJson, readRunRowOf, readRunState, seedRun } from "../../../tests/runs-db.js";
 import type { AgentCapabilities, AgentRequest } from "../../contracts/backends.js";
 import { createDefaultAgentBackendRegistry } from "../../agents/default-registry.js";
 import type { PipelineContext } from "../../shared/language/context.js";
@@ -12,7 +13,8 @@ import { abortRun, finalizeRun } from "../../run/record/run-transitions.js";
 import { loadOrCreateRun } from "./load-or-create-run.js";
 import { saveRun } from "../../run/record/run-repository.js";
 import { updateStep } from "../../run/record/run-transitions.js";
-import { readRunSnapshot } from "../../run/record/run-snapshot.js";
+import type { PersistedRun } from "../../run/persisted.js";
+import { withRunsDb } from "../../run/db/index.js";
 import { pipelineRunsDir } from "../../run/record/stores/run-storage.js";
 import { createAbortScope } from "../abort.js";
 import { NULL_RUN_OUTPUT } from "../run-output.js";
@@ -130,6 +132,12 @@ if (!REGISTRY.has(UNPRICED_BACKEND)) {
   });
 }
 
+/** The parent's own run directory. Its basename is its run id, which the runs
+ *  database shares across the suite: one per test. */
+function parentRunDirOf(root: string): string {
+  return join(root, `parent-run-${basename(root)}`);
+}
+
 function writePipeline(root: string, name: string, source: string): string {
   const path = join(root, `${name}.ts`);
   writeFileSync(path, source);
@@ -177,7 +185,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   })).build();
 `,
   );
-  const parentRunDir = join(root, "parent-run");
+  const parentRunDir = parentRunDirOf(root);
   const parent = writable(
     (
       await loadOrCreateRun({
@@ -191,13 +199,11 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     ).run,
   );
   const parentStep = parent.steps[0]!;
-  const childRunId = "verdict-child";
+  const childRunId = `verdict-child-${basename(root)}`;
   const childCtx = buildPipelineContext({ cwd: root, ticket: "P-01", agentBackendRegistry: REGISTRY });
   const childRunDir = join(pipelineRunsDir("child", "P-01", childCtx), childRunId);
-  mkdirSync(childRunDir, { recursive: true });
-  writeFileSync(
-    join(childRunDir, "state.json"),
-    JSON.stringify({
+  seedRun(
+    {
       schemaVersion: 2,
       runId: childRunId,
       name: "child",
@@ -219,7 +225,8 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
       // Terminal child: nothing left to rerun, so the parent only relays its
       // outcome.
       steps: [{ id: "child", status: "skipped", retries: 0 }],
-    }),
+    } as unknown as PersistedRun,
+    { cwd: root, logDir: childRunDir },
   );
   // The technical cause of a PREVIOUS attempt, which must not survive the one
   // that now stops on a verdict.
@@ -264,7 +271,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   })).build();
 `,
   );
-  const parentRunDir = join(root, "parent-run");
+  const parentRunDir = parentRunDirOf(root);
   const parent = writable(
     (
       await loadOrCreateRun({
@@ -278,13 +285,11 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     ).run,
   );
   const parentStep = parent.steps[0]!;
-  const childRunId = "blocked-child";
+  const childRunId = `blocked-child-${basename(root)}`;
   const childCtx = buildPipelineContext({ cwd: root, ticket: "P-01", agentBackendRegistry: REGISTRY });
   const childRunDir = join(pipelineRunsDir("child", "P-01", childCtx), childRunId);
-  mkdirSync(childRunDir, { recursive: true });
-  writeFileSync(
-    join(childRunDir, "state.json"),
-    JSON.stringify({
+  seedRun(
+    {
       schemaVersion: 2,
       runId: childRunId,
       name: "child",
@@ -311,7 +316,8 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
       rootRunId: parent.rootRunId,
       budgetScopeId: parent.budgetScopeId,
       steps: [{ id: "child", status: "skipped", retries: 0 }],
-    }),
+    } as unknown as PersistedRun,
+    { cwd: root, logDir: childRunDir },
   );
   parentStep.status = "running";
   parentStep.orchestration = {
@@ -376,7 +382,7 @@ export default ({ pipeline, forEachPipeline, actionStep, textArtifact }) => pipe
   .build();
 `,
   );
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
 
   const first = await executeParent(parentPath, root, "P", runDir, true);
   expect(first.outcome.failed).toBe(false);
@@ -407,10 +413,9 @@ export default ({ pipeline, forEachPipeline, actionStep, textArtifact }) => pipe
       buildPipelineContext({ cwd: root, ticket: "P-01", agentBackendRegistry: REGISTRY }),
     ),
     childRef.runId!,
-    "state.json",
   );
-  expect(existsSync(childStatePath)).toBe(true);
-  const childState = JSON.parse(readFileSync(childStatePath, "utf8"));
+  expect(readRunRowOf(childRef.runId!)?.logDir).toBe(childStatePath);
+  const childState = readRunJson(childStatePath);
   expect(childState.parentRunId).toBe(first.run.runId);
   expect(childState.parentNodeId).toBe("children");
   expect(childState.rootRunId).toBe(first.run.rootRunId);
@@ -444,7 +449,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   })).build();
 `,
   );
-  const parentRunDir = join(root, "parent-run");
+  const parentRunDir = parentRunDirOf(root);
   const parent = writable(
     (
       await loadOrCreateRun({
@@ -458,13 +463,11 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     ).run,
   );
   const parentStep = parent.steps[0]!;
-  const childRunId = "stopped-child";
+  const childRunId = `stopped-child-${basename(root)}`;
   const childContext = buildPipelineContext({ cwd: root, ticket: "P-01", agentBackendRegistry: REGISTRY });
   const childRunDir = join(pipelineRunsDir("child", "P-01", childContext), childRunId);
-  mkdirSync(childRunDir, { recursive: true });
-  writeFileSync(
-    join(childRunDir, "state.json"),
-    JSON.stringify({
+  seedRun(
+    {
       schemaVersion: 2,
       runId: childRunId,
       name: "child",
@@ -479,7 +482,8 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
       rootRunId: parent.rootRunId,
       budgetScopeId: parent.budgetScopeId,
       steps: [{ id: "child", status: "skipped", retries: 0 }],
-    }),
+    } as unknown as PersistedRun,
+    { cwd: root, logDir: childRunDir },
   );
   parentStep.status = "failed";
   parentStep.errors = "resume child";
@@ -501,7 +505,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   saveRun(parent);
 
   const resumed = await executeParent(parentPath, root, "P", parentRunDir, false);
-  const childState = JSON.parse(readFileSync(join(childRunDir, "state.json"), "utf8"));
+  const childState = readRunJson(childRunDir);
 
   expect(resumed.run.status).toBe("STOPPED");
   expect(resumed.run.steps[0]!.orchestration!.children[0]!.status).toBe("failed");
@@ -536,25 +540,12 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
 `,
   );
 
-  const { run, outcome } = await executeParent(parentPath, root, "PROJ-1", join(root, "parent-run"), true);
+  const { run, outcome } = await executeParent(parentPath, root, "PROJ-1", parentRunDirOf(root), true);
   expect(outcome.failed).toBe(false);
   expect(readFileSync(join(root, "trace.log"), "utf8").trim().split("\n")).toEqual(["PROJ-1:LOT-01", "PROJ-1:LOT-02"]);
   const children = run.steps[0]!.orchestration!.children.filter((child) => child.kind === "main");
   expect(children.map((child) => child.lot?.id)).toEqual(["LOT-01", "LOT-02"]);
-  const state = JSON.parse(
-    readFileSync(
-      join(
-        pipelineRunsDir(
-          "child",
-          "PROJ-1",
-          buildPipelineContext({ cwd: root, ticket: "PROJ-1", agentBackendRegistry: REGISTRY }),
-        ),
-        children[0]!.runId!,
-        "state.json",
-      ),
-      "utf8",
-    ),
-  );
+  const state = readRunJson(children[0]!.runId!);
   expect(state.lot).toMatchObject({ id: "LOT-01", title: "LOT-01" });
 });
 
@@ -588,7 +579,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
 `,
   );
 
-  const { run, outcome } = await executeParent(parentPath, root, "P", join(root, "parent-run"), true);
+  const { run, outcome } = await executeParent(parentPath, root, "P", parentRunDirOf(root), true);
   expect(outcome.failed).toBe(true);
   expect(run.status).toBe("FAIL");
   expect(readFileSync(join(root, "trace.log"), "utf8").trim().split("\n")).toEqual([
@@ -639,7 +630,7 @@ export default ({ pipeline, runPipeline, actionStep }) => pipeline("parent")
 `,
   );
 
-  const { run, outcome } = await executeParent(parentPath, root, "P", join(root, "parent-run"), true);
+  const { run, outcome } = await executeParent(parentPath, root, "P", parentRunDirOf(root), true);
   expect(outcome.failed).toBe(false);
   expect(run.status).toBe("PASS");
   expect(readFileSync(join(root, "trace.log"), "utf8").trim().split("\n")).toEqual([
@@ -647,9 +638,7 @@ export default ({ pipeline, runPipeline, actionStep }) => pipeline("parent")
     "parent:P",
   ]);
 
-  expect(JSON.parse(readFileSync(join(run.run_dir, "state.json"), "utf8")).pipelineLineage).toEqual([
-    { pipelinePath: parentPath, ticket: "P" },
-  ]);
+  expect(readRunJson(run.run_dir).pipelineLineage).toEqual([{ pipelinePath: parentPath, ticket: "P" }]);
   const parentState = run.steps[0]!.orchestration!;
   const middleRef = parentState.children.find((child) => child.key === "main")!;
   expect(middleRef.status).toBe("done");
@@ -661,9 +650,9 @@ export default ({ pipeline, runPipeline, actionStep }) => pipeline("parent")
       buildPipelineContext({ cwd: root, ticket: "P-middle", agentBackendRegistry: REGISTRY }),
     ),
     middleRef.runId!,
-    "state.json",
   );
-  const middleState = JSON.parse(readFileSync(middleStatePath, "utf8"));
+  expect(readRunRowOf(middleRef.runId!)?.logDir).toBe(middleStatePath);
+  const middleState = readRunJson(middleStatePath);
   expect(middleState.parentRunId).toBe(run.runId);
   expect(middleState.parentNodeId).toBe("middle");
   expect(middleState.rootRunId).toBe(run.rootRunId);
@@ -681,9 +670,9 @@ export default ({ pipeline, runPipeline, actionStep }) => pipeline("parent")
       buildPipelineContext({ cwd: root, ticket: "P-middle-grand", agentBackendRegistry: REGISTRY }),
     ),
     nestedRef.runId,
-    "state.json",
   );
-  const grandState = JSON.parse(readFileSync(grandStatePath, "utf8"));
+  expect(readRunRowOf(nestedRef.runId)?.logDir).toBe(grandStatePath);
+  const grandState = readRunJson(grandStatePath);
   expect(grandState.parentRunId).toBe(middleRef.runId);
   expect(grandState.parentNodeId).toBe("grandchildren");
   expect(grandState.rootRunId).toBe(run.rootRunId);
@@ -706,7 +695,7 @@ export default ({ pipeline, runPipeline }) => pipeline("self")
 `,
   );
 
-  const { run, outcome } = await executeParent(pipelinePath, root, "P-01", join(root, "parent-run"), true);
+  const { run, outcome } = await executeParent(pipelinePath, root, "P-01", parentRunDirOf(root), true);
   expect(outcome.failed).toBe(true);
   expect(run.steps[0]!.errors).toContain("pipeline/ticket pair already present");
   expect(run.steps[0]!.errors).toContain(`${pipelinePath} [P-01] → ${pipelinePath} [P-01]`);
@@ -734,7 +723,7 @@ export default ({ pipeline, runPipeline }) => pipeline("b")
 `,
   );
 
-  const { run, outcome } = await executeParent(aPath, root, "P-01", join(root, "parent-run"), true);
+  const { run, outcome } = await executeParent(aPath, root, "P-01", parentRunDirOf(root), true);
   expect(outcome.failed).toBe(true);
   expect(run.outcome?.reason).toContain(`${aPath} [P-01] → ${bPath} [P-01] → ${aPath} [P-01]`);
 });
@@ -825,7 +814,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
       await loadOrCreateRun({
         pipelinePath: parentPath,
         ticket: "P",
-        runDir: join(root, "parent-run"),
+        runDir: parentRunDirOf(root),
         fresh: true,
         context,
         worktree: false,
@@ -839,7 +828,8 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     config: context.config,
     agentBackendRegistry: REGISTRY,
   });
-  const childRunDir = join(pipelineRunsDir("child", "P-01", childContext), "manual-child");
+  const manualChildId = `manual-child-${basename(root)}`;
+  const childRunDir = join(pipelineRunsDir("child", "P-01", childContext), manualChildId);
   const { run: childRun } = await loadOrCreateRun({
     pipelinePath: childPath,
     ticket: "P-01",
@@ -874,7 +864,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
         kind: "main",
         pipeline: `./${childPath.slice(root.length + 1)}`,
         ticket: "P-01",
-        runId: "manual-child",
+        runId: manualChildId,
         status: "running",
         accountedCostUsd: 0,
       },
@@ -882,7 +872,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   };
   saveRun(parent);
 
-  const firstResume = await executeParent(parentPath, root, "P", join(root, "parent-run"), false, context);
+  const firstResume = await executeParent(parentPath, root, "P", parentRunDirOf(root), false, context);
   expect(firstResume.outcome.failed).toBe(false);
   expect(firstResume.run.steps[0]!.control?.total_cost_usd).toBeCloseTo(0.4, 10);
   expect(firstResume.run.steps[0]!.orchestration!.children[0]!.status).toBe("done");
@@ -894,7 +884,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   updateStep(firstResume.run, firstResume.run.steps[0]!, "failed", "interruption after accounting");
   writable(firstResume.run).status = "FAIL";
   saveRun(writable(firstResume.run));
-  const secondResume = await executeParent(parentPath, root, "P", join(root, "parent-run"), false, context);
+  const secondResume = await executeParent(parentPath, root, "P", parentRunDirOf(root), false, context);
   expect(secondResume.outcome.failed).toBe(false);
   expect(secondResume.run.steps[0]!.control?.total_cost_usd).toBeCloseTo(0.4, 10);
   expect(secondResume.run.steps[0]!.orchestration!.children[0]!.accountedCostUsd).toBeCloseTo(0.4, 10);
@@ -944,7 +934,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     },
   });
 
-  const { run, outcome } = await executeParent(parentPath, root, "P", join(root, "parent-run"), true, context);
+  const { run, outcome } = await executeParent(parentPath, root, "P", parentRunDirOf(root), true, context);
   expect(outcome.failed).toBe(true);
   expect(outcome.budgetExceeded).toBe(true);
   expect(run.steps[0]!.control?.total_cost_usd).toBeCloseTo(1, 10);
@@ -966,7 +956,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     "P-02",
     buildPipelineContext({ cwd: root, ticket: "P-02", config: context.config, agentBackendRegistry: REGISTRY }),
   );
-  const childState = JSON.parse(readFileSync(join(childStateDir, second.runId!, "state.json"), "utf8"));
+  const childState = readRunJson(join(childStateDir, second.runId!));
   expect(childState.max_cost_usd).toBeCloseTo(0.2, 10);
   expect(childState.steps[0].retries).toBe(0);
 });
@@ -1009,14 +999,14 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
       profiles: { ...base.config.profiles, coder: { backends: { [COST_BACKEND]: {} } } },
     },
   });
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
 
   const { run, outcome } = await executeParent(parentPath, root, "P", runDir, true, context);
   expect(outcome.failed).toBe(true);
   expect(runSpend(run).usd).toBeCloseTo(0.4, 10);
   expect(run.steps[0]!.control?.total_cost_usd).toBeCloseTo(0.4, 10);
   expect(run.total_control?.total_cost_usd).toBeCloseTo(0.4, 10);
-  const snapshot = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8"));
+  const snapshot = readRunJson(runDir);
   expect(snapshot.steps[0].control.total_cost_usd).toBeCloseTo(0.4, 10);
   expect(snapshot.total_control.total_cost_usd).toBeCloseTo(0.4, 10);
 });
@@ -1051,7 +1041,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
     agentBackendRegistry: REGISTRY,
     config: { ...base.config, profiles: { ...base.config.profiles, coder: { backends: { [COST_BACKEND]: {} } } } },
   });
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
 
   // The child spends its own $1 cap on step "a" and stops with "rerun with --budget".
   const first = await executeParent(parentPath, root, "P", runDir, true, context);
@@ -1200,7 +1190,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
     config: { ...base.config, profiles: { ...base.config.profiles, coder: { backends: { [UNPRICED_BACKEND]: {} } } } },
   });
 
-  const { outcome } = await executeParent(parentPath, root, "P", join(root, "parent-run"), true, context);
+  const { outcome } = await executeParent(parentPath, root, "P", parentRunDirOf(root), true, context);
 
   // No ceiling here, so the parent's own ledger decides nothing: only the child's
   // report says why the run ended.
@@ -1245,7 +1235,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     overlapping.open = resolve;
   });
 
-  const { run, outcome } = await executeParent(parentPath, root, "P", join(root, "parent-run"), true, context);
+  const { run, outcome } = await executeParent(parentPath, root, "P", parentRunDirOf(root), true, context);
 
   expect(outcome.failed).toBe(false);
   expect(overlapping.arrived).toBe(2);
@@ -1260,7 +1250,7 @@ test("pipeline-orchestration: a fan-out stops spawning children once its ceiling
   const { run: parent } = await loadOrCreateRun({
     pipelinePath: parentPath,
     ticket: "P",
-    runDir: join(root, "parent-run"),
+    runDir: parentRunDirOf(root),
     fresh: true,
     context,
     worktree: false,
@@ -1303,7 +1293,7 @@ test("pipeline-orchestration: an authorized fan-out runs every item and both cal
   const { run: parent } = await loadOrCreateRun({
     pipelinePath: parentPath,
     ticket: "P",
-    runDir: join(root, "parent-run"),
+    runDir: parentRunDirOf(root),
     fresh: true,
     context,
     allowUnmetered: true,
@@ -1324,7 +1314,7 @@ test("pipeline-orchestration: an authorized fan-out runs every item and both cal
 test("pipeline-orchestration: re-reconciling a child that costs nothing new keeps its unknown price", async () => {
   const root = mkdtempSync(join(tmpdir(), "pipeline-compose-zero-delta-"));
   const { parentPath, context } = unpricedComposition(root);
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
   unpricedSpawns.length = 0;
 
   // First pass: the child spends tokens at an unknown price, so the parent stops
@@ -1383,7 +1373,7 @@ test("pipeline-orchestration: re-reconciling a child that costs nothing new keep
   const second = await executeRunSteps(parent, { resuming: true }, stepLoopDeps(NULL_RUN_OUTPUT), context);
   finalizeRun(parent, second);
 
-  const snapshot = readRunSnapshot(join(runDir, "state.json"))!;
+  const snapshot = readRunState(runDir)!;
   expect(snapshot.steps[0]?.control?.total_cost_usd).toBe(0);
   expect(snapshot.steps[0]?.control?.cost_unknown).toBe(true);
   expect(snapshot.cost_unaccounted).toBe(true);
@@ -1392,7 +1382,7 @@ test("pipeline-orchestration: re-reconciling a child that costs nothing new keep
 test("pipeline-orchestration: an authorized root propagates the authorization to its children", async () => {
   const root = mkdtempSync(join(tmpdir(), "pipeline-compose-unmetered-root-"));
   const { parentPath, context } = unpricedComposition(root);
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
 
   const { run: parent } = await loadOrCreateRun({
     pipelinePath: parentPath,
@@ -1413,7 +1403,7 @@ test("pipeline-orchestration: an authorized root propagates the authorization to
   expect(outcome.costUnaccounted).toBe(false);
   const childRef = parent.steps[0]!.orchestration!.children[0]!;
   expect(childRef.status).toBe("done");
-  const childSnapshot = readRunSnapshot(join(pipelineRunsDir("child", "P", context), childRef.runId!, "state.json"))!;
+  const childSnapshot = readRunState(join(pipelineRunsDir("child", "P", context), childRef.runId!))!;
   expect(childSnapshot.allow_unmetered).toBe(true);
   expect(childSnapshot.cost_unaccounted).toBe(true);
   expect(childSnapshot.steps.map((step) => step.status)).toEqual(["done", "done"]);
@@ -1424,7 +1414,7 @@ test("pipeline-orchestration: an authorized root propagates the authorization to
 test("pipeline-orchestration: a composed child cannot authorize itself past a strict ancestor", async () => {
   const root = mkdtempSync(join(tmpdir(), "pipeline-compose-unmetered-child-"));
   const { parentPath, context } = unpricedComposition(root);
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
 
   // A strict root: the child stops after its first unpriced attempt, and the
   // parent reports the accounting stop rather than a technical failure.
@@ -1442,7 +1432,7 @@ test("pipeline-orchestration: a composed child cannot authorize itself past a st
 
   const childRef = parent.steps[0]!.orchestration!.children[0]!;
   const childDir = join(pipelineRunsDir("child", "P", context), childRef.runId!);
-  const stopped = readRunSnapshot(join(childDir, "state.json"))!;
+  const stopped = readRunState(childDir)!;
   expect(stopped.cost_unaccounted).toBe(true);
   expect(stopped.allow_unmetered).toBeUndefined();
   expect(stopped.steps.map((step) => step.status)).toEqual(["done", "pending"]);
@@ -1482,7 +1472,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   })).build();
 `,
   );
-  const parentRunDir = join(root, "parent-run");
+  const parentRunDir = parentRunDirOf(root);
   const context = buildPipelineContext({ cwd: root, ticket: "P", agentBackendRegistry: REGISTRY });
   const parent = writable(
     (
@@ -1497,7 +1487,7 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
     ).run,
   );
   const parentStep = parent.steps[0]!;
-  const childRunId = "named-child";
+  const childRunId = `named-child-${basename(root)}`;
   parentStep.status = "running";
   parentStep.orchestration = {
     kind: "forEachPipeline",
@@ -1518,7 +1508,12 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
   saveRun(parent);
   const childContext = buildPipelineContext({ cwd: root, ticket: "P-01", agentBackendRegistry: REGISTRY });
   const childRunDir = join(pipelineRunsDir("child", "P-01", childContext), childRunId);
-  return { parentPath, parentRunDir, childRunDir };
+  return { parentPath, parentRunDir, childRunDir, childRunId };
+}
+
+/** Lose a run's journal, as a crash or a hand cleanup would. */
+function dropJournal(runId: string): void {
+  withRunsDb({}, (db) => db.run("DELETE FROM run_events WHERE run_id = ?", [runId]));
 }
 
 // Invariant (S6): a child identity whose reference has `startedAt` is never
@@ -1526,8 +1521,8 @@ export default ({ pipeline, forEachPipeline }) => pipeline("parent")
 // child, so the runId alone allows a retry; `startedAt` forbids it.
 test("invariant: a started child with a lost child snapshot never starts a second child under that identity", async () => {
   const root = mkdtempSync(join(tmpdir(), "pipeline-invariant-child-identity-"));
-  const { parentPath, parentRunDir, childRunDir } = await parentWithNamedChild(root, true);
-  rmSync(join(parentRunDir, "events.jsonl"), { force: true });
+  const { parentPath, parentRunDir, childRunDir, childRunId } = await parentWithNamedChild(root, true);
+  dropJournal(basename(parentRunDir));
 
   const { run, outcome } = await executeParent(parentPath, root, "P", parentRunDir, false);
 
@@ -1538,6 +1533,7 @@ test("invariant: a started child with a lost child snapshot never starts a secon
   // The child's step never ran, and no run directory was created for the identity.
   expect(existsSync(join(root, "trace.log"))).toBe(false);
   expect(existsSync(childRunDir)).toBe(false);
+  expect(readRunRowOf(childRunId)).toBeNull();
 });
 
 // Invariant: a reference bound to a run id without `startedAt` is a crash
@@ -1545,19 +1541,19 @@ test("invariant: a started child with a lost child snapshot never starts a secon
 // the initialization under the SAME id, and the child runs exactly once.
 test("invariant: a child bound but never started is retried under the same identity", async () => {
   const root = mkdtempSync(join(tmpdir(), "pipeline-invariant-child-bound-"));
-  const { parentPath, parentRunDir, childRunDir } = await parentWithNamedChild(root, false);
+  const { parentPath, parentRunDir, childRunDir, childRunId } = await parentWithNamedChild(root, false);
 
   const { run, outcome } = await executeParent(parentPath, root, "P", parentRunDir, false);
 
   expect(outcome.failed).toBe(false);
   expect(run.status).toBe("PASS");
   const ref = run.steps[0]!.orchestration!.children[0]!;
-  expect(ref).toMatchObject({ status: "done", runId: "named-child" });
+  expect(ref).toMatchObject({ status: "done", runId: childRunId });
   expect(readFileSync(join(root, "trace.log"), "utf8").trim().split("\n")).toEqual(["child:P-01"]);
-  expect(existsSync(join(childRunDir, "state.json"))).toBe(true);
+  expect(readRunRowOf(childRunId)?.logDir).toBe(childRunDir);
   const events = readRunEvents(parentRunDir);
   expect(events.filter((event) => event.type === "pipeline.child.started").map((event) => event.childRunId)).toEqual([
-    "named-child",
+    childRunId,
   ]);
   expect(events.filter((event) => event.type === "pipeline.child.finished")).toHaveLength(1);
 });
@@ -1576,7 +1572,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   .build();
 `,
   );
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
   const first = await executeParent(parentPath, root, "P", runDir, true);
   expect(first.run.status).toBe("PASS");
   const firstStep = writable(first.run.steps[0]!);
@@ -1589,7 +1585,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   updateStep(first.run, firstStep, "failed", "crash before settlement");
   writable(first.run).status = "RUNNING";
   saveRun(writable(first.run));
-  rmSync(join(runDir, "events.jsonl"));
+  dropJournal(first.run.runId!);
 
   const resumed = await executeParent(parentPath, root, "P", runDir, false);
 
@@ -1640,7 +1636,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
 test("pipeline-orchestration: a child already finished is settled without running again, and charged once", async () => {
   const root = mkdtempSync(join(tmpdir(), "pipeline-compose-finished-child-"));
   const { parentPath, context } = pricedComposition(root, 1);
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
   costCalls.length = 0;
 
   const first = await executeParent(parentPath, root, "P", runDir, true, context);
@@ -1664,9 +1660,10 @@ test("pipeline-orchestration: a child already finished is settled without runnin
   updateStep(first.run, firstStep, "failed", "crash before settlement");
   writable(first.run).status = "RUNNING";
   saveRun(writable(first.run));
-  const childState = join(pipelineRunsDir("child", "P", context), ref.runId!, "state.json");
-  const childBytes = readFileSync(childState, "utf8");
-  expect(readRunSnapshot(childState)?.status).toBe("PASS");
+  const childState = join(pipelineRunsDir("child", "P", context), ref.runId!);
+  const childBytes = readRunRowOf(childState)?.stateJson;
+  expect(childBytes).toBeDefined();
+  expect(readRunState(childState)?.status).toBe("PASS");
 
   // A second launch of the child would hit this trap and fail the run.
   costCalls.push({ ok: false, cost: 5 });
@@ -1674,7 +1671,7 @@ test("pipeline-orchestration: a child already finished is settled without runnin
   costCalls.length = 0;
 
   // S10: the parent settles its ref from the PASS child without writing it.
-  expect(readFileSync(childState, "utf8")).toBe(childBytes);
+  expect(readRunRowOf(childState)?.stateJson).toBe(childBytes);
   expect(resumed.run.status).toBe("PASS");
   expect(runSpend(resumed.run).usd).toBeCloseTo(1, 10);
   const step = resumed.run.steps[0]!;
@@ -1722,7 +1719,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   .build();
 `,
   );
-  const parentRunDir = join(root, "parent-run");
+  const parentRunDir = parentRunDirOf(root);
   const context = buildPipelineContext({ cwd: root, ticket: "P", agentBackendRegistry: REGISTRY });
   const parent = writable(
     (
@@ -1737,13 +1734,11 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
     ).run,
   );
   const parentStep = parent.steps[0]!;
-  const childRunId = "interrupted-child";
+  const childRunId = `interrupted-child-${basename(root)}`;
   const childContext = buildPipelineContext({ cwd: root, ticket: "C-1", agentBackendRegistry: REGISTRY });
   const childRunDir = join(pipelineRunsDir("child", "C-1", childContext), childRunId);
-  mkdirSync(childRunDir, { recursive: true });
-  writeFileSync(
-    join(childRunDir, "state.json"),
-    JSON.stringify({
+  seedRun(
+    {
       schemaVersion: 2,
       runId: childRunId,
       name: "child",
@@ -1761,7 +1756,8 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
         { id: "a", status: "aborted", retries: 0 },
         { id: "b", status: "pending", retries: 0 },
       ],
-    }),
+    } as unknown as PersistedRun,
+    { cwd: root, logDir: childRunDir },
   );
   parentStep.status = "aborted";
   parentStep.orchestration = {
@@ -1791,7 +1787,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   expect(resumed.run.status).toBe("PASS");
   expect(resumed.run.steps[0]!.orchestration!.children[0]).toMatchObject({ status: "done", runId: childRunId });
   expect(readFileSync(join(root, "trace.log"), "utf8").trim().split("\n")).toEqual(["a:C-1", "b:C-1"]);
-  const childState = readRunSnapshot(join(childRunDir, "state.json"))!;
+  const childState = readRunState(childRunDir)!;
   expect(childState.status).toBe("PASS");
   expect(childState.aborted).toBeFalsy();
   expect(childState.steps.map((step) => step.status)).toEqual(["done", "done"]);
@@ -1858,7 +1854,7 @@ function childEvents(runDir: string) {
 test("pipeline-orchestration: a nested tree resumes under the same identities and is charged once per level", async () => {
   const root = mkdtempSync(join(tmpdir(), "pipeline-compose-nested-"));
   const { rootPath, context } = nestedComposition(root);
-  const runDir = join(root, "root-run");
+  const runDir = join(root, `root-run-${basename(root)}`);
   costCalls.length = 0;
 
   const first = await executeParent(rootPath, root, "R", runDir, true, context);
@@ -1883,13 +1879,13 @@ test("pipeline-orchestration: a nested tree resumes under the same identities an
   // $1 then $1, and carrying the leaf's figures.
   const midContext = buildPipelineContext({ cwd: root, ticket: "M-1", agentBackendRegistry: REGISTRY });
   const midRunDir = join(pipelineRunsDir("mid", "M-1", midContext), midRef.runId!);
-  const mid = readRunSnapshot(join(midRunDir, "state.json"))!;
+  const mid = readRunState(midRunDir)!;
   expect(mid.status).toBe("PASS");
   const leafRef = mid.steps[0]!.orchestration!.children[0]!;
   expect(leafRef).toMatchObject({ status: "done", accountedCostUsd: 2 });
   expect(mid.steps[0]!.control?.total_cost_usd).toBeCloseTo(2, 10);
   const leafContext = buildPipelineContext({ cwd: root, ticket: "L-1", agentBackendRegistry: REGISTRY });
-  const leaf = readRunSnapshot(join(pipelineRunsDir("leaf", "L-1", leafContext), leafRef.runId!, "state.json"))!;
+  const leaf = readRunState(join(pipelineRunsDir("leaf", "L-1", leafContext), leafRef.runId!))!;
   expect(leaf.status).toBe("PASS");
   expect(leaf.total_control?.total_cost_usd).toBeCloseTo(2, 10);
   // Durations travel with the dollars: the leaf's time is the mid node's time,
@@ -1946,7 +1942,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   .build();
 `,
   );
-  const runDir = join(root, "parent-run");
+  const runDir = parentRunDirOf(root);
   const context = buildPipelineContext({ cwd: root, ticket: "P", agentBackendRegistry: REGISTRY });
   const { run: parent } = await loadOrCreateRun({
     pipelinePath: parentPath,
@@ -1978,7 +1974,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   expect(parent.steps[0]!.status).toBe("aborted");
   const ref = parent.steps[0]!.orchestration!.children[0]!;
   const childContext = buildPipelineContext({ cwd: root, ticket: "C-1", agentBackendRegistry: REGISTRY });
-  const child = readRunSnapshot(join(pipelineRunsDir("child", "C-1", childContext), ref.runId!, "state.json"))!;
+  const child = readRunState(join(pipelineRunsDir("child", "C-1", childContext), ref.runId!))!;
   expect(child.status).toBe("ABORTED");
   expect(child.aborted).toBe(true);
   expect(child.steps.map((step) => step.status)).toEqual(["aborted", "pending"]);
@@ -2014,7 +2010,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   const { run: parent } = await loadOrCreateRun({
     pipelinePath: parentPath,
     ticket: "P",
-    runDir: join(root, "parent-run"),
+    runDir: parentRunDirOf(root),
     fresh: true,
     context,
     worktree: false,
@@ -2063,7 +2059,7 @@ export default ({ pipeline, runPipeline }) => pipeline("parent")
   .add(runPipeline({ id: "child", name: "Child", pipeline: "./child.ts" })).build();
 `,
     );
-    const runDir = join(root, "parent-run");
+    const runDir = parentRunDirOf(root);
     writeFileSync(join(root, "fail-check"), "");
     const failed = await executeParent(parentPath, root, "P", runDir, true);
     expect(failed.run.status).toBe("FAIL");
@@ -2122,7 +2118,7 @@ export default ({ pipeline, runPipeline, actionStep }) => pipeline("parent")
 `,
     );
 
-    const { run } = await executeParent(parentPath, root, "P", join(root, "parent-run"), true);
+    const { run } = await executeParent(parentPath, root, "P", parentRunDirOf(root), true);
 
     expect(run.status).toBe("PASS");
     const childRunId = run.steps[1]!.orchestration!.children[0]!.runId!;

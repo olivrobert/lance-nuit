@@ -8,8 +8,8 @@
 //
 // Every read goes through the runner's own readers: the run record's
 // `listWorkItemLatestRuns`, the work-item store's `WorkItemArtifactStore` and
-// `gateDecisionStatus`. This module composes them, it never parses `state.json`
-// or the journal itself. Nothing is
+// `gateDecisionStatus`. This module composes them, it never parses a run
+// snapshot or the journal itself. Nothing is
 // cached across calls — a per-call cache is enough for a few dozen work items
 // per project, and a persistent one would show a stale morning box.
 
@@ -19,13 +19,12 @@ import type { StepFailCause, StepFailKind } from "../../contracts/backends.js";
 import type { PersistedRun } from "../../run/index.js";
 import {
   awaitsHuman,
-  type HistoryEntry,
   hasVerdict,
   isCompleted,
   isFailure,
   lastPassInterrupted,
   owesWork,
-  readHistory,
+  readRunBranches,
   runSpend,
 } from "../../run/index.js";
 import { workItemLayout } from "../../work-items/index.js";
@@ -57,15 +56,16 @@ function groupOf(status: ItemStatus): ItemGroup {
  *  merely finished last. */
 export const GROUP_ORDER: readonly ItemGroup[] = ["decision", "failure", "running", "done"];
 
-/** Per-call memory. The history file and the launch directory are the reads
- *  shared by every item, so reading each once per call is the whole point. */
+/** Per-call memory. The branches of a project's runs and the launch directory
+ *  are the reads shared by every item, so reading each once per call is the
+ *  whole point. */
 interface RequestCache {
-  history: Map<string, HistoryEntry[]>;
+  branches: Map<string, ReadonlyMap<string, string>>;
   launches: Map<string, Launch>;
 }
 
 function createCache(options: ReadModelOptions): RequestCache {
-  return { history: new Map(), launches: latestLaunchByItem(options) };
+  return { branches: new Map(), launches: latestLaunchByItem(options) };
 }
 
 /** The runner's failure kinds in the dashboard's words. */
@@ -97,7 +97,7 @@ function itemFailureOf(failure: RunFailure): ItemFailure {
  * The step whose last attempt the runner died in, which only a run authorized
  * with `--replay-interrupted` replays.
  *
- * Two situations, both read from the attempts of `state.json`: a crashed run not
+ * Two situations, both read from the attempts of the snapshot: a crashed run not
  * resumed yet, whose attempt is still open; and a run a plain resume settled then
  * stopped on that attempt (`step-admission.ts`), a stop with no subject.
  */
@@ -117,15 +117,14 @@ function costOf(state: PersistedRun): ItemCost {
   return itemCost(runSpend(state));
 }
 
-/** Branch of the run, as the central history recorded it at finalization. */
+/** Branch of the run, as its row recorded it when the run finished. */
 function branchOf(project: ProjectEntry, runId: string, cache: RequestCache): string | undefined {
-  let entries = cache.history.get(project.cwd);
-  if (!entries) {
-    entries = readHistory(project.cwd);
-    cache.history.set(project.cwd, entries);
+  let branches = cache.branches.get(project.cwd);
+  if (!branches) {
+    branches = readRunBranches(project.cwd);
+    cache.branches.set(project.cwd, branches);
   }
-  const branch = entries.find((entry) => entry.runId === runId)?.branch;
-  return typeof branch === "string" && branch.length > 0 ? branch : undefined;
+  return branches.get(runId);
 }
 
 /**

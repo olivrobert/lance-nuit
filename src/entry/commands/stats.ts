@@ -1,6 +1,6 @@
-// Cross-run statistics: every run of the project, read from its snapshot while it
-// still reads and from its `pipeline-history/runs.jsonl` line once it is gone
-// (`run/stats/history-runs.ts`), the same runs and amounts as the dashboard's
+// Cross-run statistics: every run of the project in the runs database, those
+// imported from the former `pipeline-history/runs.jsonl` included
+// (`run/stats/history-reader.ts`), the same runs and amounts as the dashboard's
 // statistics page.
 //
 // Like the other diagnostics it takes neither the lock nor the git guard, and it
@@ -110,7 +110,7 @@ export function renderStats(
     const hint =
       aggregate.childrenSkipped > 0
         ? " Only nested runs matched; use --include-children to list them."
-        : " Run a pipeline, or check that the work items or .lance-nuit/pipeline-history/runs.jsonl hold one.";
+        : " Run a pipeline; runs recorded before the runs database are imported by `lancenuit migrate-runs`.";
     return `No run in history${label}.${hint}`;
   }
 
@@ -172,7 +172,7 @@ export function renderStats(
 }
 
 /** Where the project keeps its runs. A malformed `config.json` costs a custom
- *  work-item root, not the summary: the runs' lines are still read. */
+ *  work-item root, not the summary: the runs are still read. */
 function historyLocation(cwd: string): RunsLocation {
   try {
     return { cwd, specPath: loadPipelineConfig(cwd).specPath };
@@ -185,7 +185,7 @@ export const statsCommand: RunnerCommand = {
   id: "stats",
   flag: "--stats",
   key: "stats",
-  desc: "Summarize pipeline-history across runs: status, cost, tokens, failing phases.",
+  desc: "Summarize the project's runs: status, cost, tokens, failing phases.",
   run(args: StatsArgs): number {
     let sinceMs: number | undefined;
     if (args.since) {

@@ -1,10 +1,10 @@
 //
 // Single derivation of a run verdict from its steps.
 //
-// `finalizeRun` writes this verdict to the snapshot; `run-stats-projector` recalculates
+// `finalizeRun` writes this verdict to the snapshot; `recordedVerdict` recalculates
 // it when the snapshot has no usable verdict. The precedence is the one table of
 // `run-status.ts`, which also names the report headline and the exit code, so
-// runs.jsonl, the persisted state and the console cannot diverge on it.
+// the stats, the persisted state and the console cannot diverge on it.
 
 import type { PersistedRun } from "../persisted.js";
 import type { DeepReadonly } from "../run.js";

@@ -38,21 +38,19 @@ own ID. The `fork` option forces either behaviour when a pipeline needs it.
 ## What is persisted
 
 For each step the runner records the session, provider usage, and step totals
-in `state.json`, with every attempt and its log path (see
+in the run snapshot, with every attempt and its log path (see
 [which record is authoritative](persistence.md#which-record-is-authoritative)).
 Attempt output is stored at:
 
 ```text
 runs/<pipeline>/<run-id>/
-├── state.json
-├── events.jsonl
 ├── feed.jsonl
 └── steps/<step>/attempt-001/
     ├── output.log
     └── command.txt   # the rendered command or prompt, written when the attempt starts
 ```
 
-The event journal (`events.jsonl`) is an append-only trace of the contract
+The event journal (the `run_events` table of the runs database) is an append-only trace of the contract
 events; the live feed (`feed.jsonl`) carries the runner's output events, the bash
 output and the raw backend stream. A resume truncates neither. Its event types and the way a reader classifies the lines it does not
 recognize are described in [persistence](persistence.md#the-event-journal). Cost

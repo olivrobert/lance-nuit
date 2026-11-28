@@ -26,7 +26,7 @@ up in the worktree first, then in the main clone; see
 [Worktrees](usage.md#worktrees) for when each one runs.
 
 The state the runner writes under a kit — `run/runner.lock`, `runs/`,
-`pipeline-history/` (`runs.jsonl`, `pricing.json`, `scans/`) and the default
+`pipeline-history/pricing.json` and the default
 `work-items/` root — is named in `shared/env/kit-layout.ts`, along with the
 worktree root and the runner's installation directory.
 
@@ -64,15 +64,19 @@ A set of ready-made review steps is available as a TypeScript example in
 [`examples/builtin-reviews`](../examples/builtin-reviews/README.md). It is not
 loaded from kit paths; project pipelines own their quality steps directly.
 
+**Runs database.** The state of every run — snapshot, journal, `latest` flag,
+closure, lock, origin — and the scan records live in one SQLite file shared by all
+projects, `<user kit>/runs.sqlite`. `$LANCENUIT_DB` sets another path, and
+`$PIPELINE_HOME` moves the kit that holds it. See
+[persistence](persistence.md#statistics-and-retention).
+
 **Run origins.** When the caller's environment carries `LANCENUIT_ORIGIN` (a
-plain name such as `chief:<thread id>`), every run it starts or resumes writes
-`<user kit>/run-origins/<runId>.json` = `{ origin, runId, runDir, recordedAt }`,
-where `runDir` is the physical path (symlinks resolved, so it outlives a cleaned
-`--worktree`).
-An app that launched runs finds them there, whatever the project or `specPath`,
-then reads `<runDir>/state.json`. The last caller wins; a caller without the
-variable leaves the record as it was. A night in the VM keeps its own `origin`
-file instead (`tools/night-vm/LIVE.md`).
+plain name such as `chief:<thread id>`), every run it starts or resumes stores it
+in the `origin` column of its row in the runs database. An app that launched
+runs queries that column, whatever the project or `specPath`; the row's `log_dir`
+is the physical path of the run directory (symlinks resolved, so it outlives a
+cleaned `--worktree`). The last caller wins; a caller without the variable leaves
+the origin as it was. `export-runs` and `import-runs` carry it with the run.
 
 **Run a pipeline by name.** `--pipeline` accepts both forms, separated by
 `^[a-z][a-z0-9-]*$`: a matching value is a NAME resolved through the chain; a value
@@ -94,7 +98,7 @@ path and is not looked up in the chain.
 ## State and work-item paths
 
 `specPath` defaults to `.lance-nuit/work-items` and is resolved relative to the
-run cwd. For a ticket, artifacts and state are stored under:
+run cwd. For a ticket, artifacts and run files are stored under:
 
 ```text
 <specPath>/<ticket>/
@@ -102,13 +106,14 @@ run cwd. For a ticket, artifacts and state are stored under:
 ├── reports/
 ├── decisions/
 └── runs/<pipeline>/<runId>/
-    ├── state.json
+    ├── feed.jsonl
     └── steps/<step>/attempt-XXX/{output.log,command.txt}
 ```
 
+The run's snapshot and journal are in the runs database, not in this directory.
+
 The top-level `.lance-nuit/runs/` fallback is used only for runs without a ticket.
-`.lance-nuit/run/` is a local lock/worktree directory, not the canonical snapshot
-location. Worktree setup copies the project config into the linked worktree;
+`.lance-nuit/run/` is a local checkout-lock/worktree directory; it holds no run state. Worktree setup copies the project config into the linked worktree;
 `$PIPELINE_HOME` is still the shared kit root.
 
 What a worktree must not own, it links back to the main clone: the whole
@@ -119,21 +124,13 @@ follow links, and backends grant that directory beside the worktree cwd.
 
 ```text
 <project>/.lance-nuit/pipeline-history/
-├── runs.jsonl                 # one line per logical run
-├── pricing.json               # rate table, merged with the user kit's
-└── scans/<scan>.json          # one record per --scan dispatch
+└── pricing.json               # rate table, merged with the user kit's
 ```
 
-`runs.jsonl` is the copy of each run that `lancenuit stats` and the dashboard's
-statistics page read once the run's snapshot is gone,
-`pricing.json` the rate table for backends that report no cost, and `scans/`
-holds one record per scan, named `<start instant>-<pipeline>-<short id>.json` so
-that the directory lists chronologically. Kept inside a worktree, all three
-would die with it — the runs would vanish from the history, every run priced
-from that table would read as unknown cost, and the scan record would be lost
-along with the worktrees whose children it accounts for. A scan is dispatched
-from the main clone, which is where its record therefore belongs. See
-[persistence](persistence.md#scan-records) for the record itself.
+`pricing.json` is the rate table for backends that report no cost. Kept inside a
+worktree, it would die with it, and every run priced from that table would read
+as unknown cost. Scan records are rows of the runs database, not files; see
+[persistence](persistence.md#scan-records).
 
 `.lance-nuit/pipelines/` is linked for the opposite reason: not to keep what the
 worktree writes, but to give it something to read. A project that git-ignores its

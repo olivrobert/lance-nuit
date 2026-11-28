@@ -2,10 +2,8 @@
 // One step, opened: what each attempt cost and why it ended, what the chosen
 // attempt was given and what it printed, and the artifacts it produced.
 //
-// The attempts come from the journal, not from `state.json`: the snapshot keeps
-// only what a resume needs, and the journal is where every attempt is recorded
-// once. The run record projects them (`readRunHistory`) as a resume does, so the
-// dashboard numbers attempts exactly as a resume would.
+// The attempts come from the run's snapshot, the record a resume starts from, so
+// the dashboard numbers attempts exactly as a resume would.
 //
 // This read is made when a reader opens a step, never by the item's poll: the
 // whole journal is parsed, and a few hundred kilobytes per item per poll would be
@@ -92,7 +90,11 @@ function excerpt(path: string, limit: number, from: "head" | "tail"): { text: st
     // `logs --clean`: nothing to show, which the panel says itself.
     return undefined;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } catch {
+      // The excerpt is already read: a failed close must not discard it.
+    }
   }
 }
 

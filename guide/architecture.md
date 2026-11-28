@@ -25,7 +25,7 @@ step loop
         +--> pipeline runner   nested pipeline
         |
         v
-state.json + events.jsonl + attempt logs + run history
+runs database (snapshot, journal, history) + feed and attempt logs
         |
         v
 console report, resumable outcome, token and cost projection
@@ -156,8 +156,8 @@ the files inside import each other freely.
 
 | Module | Entry | Owns |
 | --- | --- | --- |
-| `src/run/record/` | `index.ts` | A run: its snapshot (`state.json`), journal (`events.jsonl`), attempt logs and closure file; the meaning of a run status; every write to a run (transitions, named writes, opening and restoring); the cost ledger, budget and cost gate. Outside it a run is a read-only `RunView` (§7). |
-| `src/run/stats/` | `index.ts` | The cross-run history (`pipeline-history/runs.jsonl`): one summary per finished run, and the one reader of the history, which takes each run from its snapshot while it reads and from its line once it is gone. |
+| `src/run/record/` | `index.ts` | A run: its snapshot and journal (rows of the runs database), closure, lock, attempt logs and live feed; the meaning of a run status; every write to a run (transitions, named writes, opening and restoring); the cost ledger, budget and cost gate. Outside it a run is a read-only `RunView` (§7). |
+| `src/run/stats/` | `index.ts` | The cross-run history, read from the `runs` table of the runs database by the one reader `lancenuit stats` and the dashboard share; the git branch and commit stamped on a finished run's row; the parser of the former `pipeline-history/runs.jsonl` its import reads. |
 | `src/work-items/store/` | `index.ts` | What the runner keeps beside a ticket, outside any run: artifacts, the human decisions bound to them and the gate status they give, the freshness lock (`artifacts/lock.json`), and the work-item layout. |
 | `src/work-items/providers/` | `registry.ts` | The tracker adapters (Jira, GitHub, …) behind the work-item contract. |
 | `src/execution/step/` | `step-loop.ts` | Loading the definition and selection a run opens with; executing a step: admission, attempts, retries, verdicts, repairs, composed children. |
@@ -520,14 +520,15 @@ A run keeps operational state close to its work item:
 ├── artifacts/       business outputs declared by the pipeline
 ├── reports/         machine and human review reports
 ├── runs/<pipeline>/<run-id>/
-│   ├── state.json
-│   ├── events.jsonl
 │   ├── feed.jsonl
 │   └── steps/<step>/attempt-001/output.log
 └── decisions/       approval records when the pipeline declares them
 ```
 
-Persisted formats (`state.json`, `events.jsonl`) and configuration files
+The run's snapshot, journal, `latest` flag, closure and lock are rows of the
+global runs database (`~/.lance-nuit/runs.sqlite`), not files of the work item.
+
+Persisted formats (the run snapshot and journal, stored in the runs database) and configuration files
 (`config.json`) are read through runtime schemas (`run/record/schema.ts`,
 `run/record/journal-schema.ts`, `shared/env/config.schema.ts`). Two rules keep that boundary
 honest:
@@ -538,16 +539,16 @@ honest:
   DSL is inferred from one. The installed DSL declarations must contain no
   reference to `zod` (`tests/project/declarations-no-zod.test.ts` guards it).
 - The diagnostic policy is set per boundary: a malformed `config.json` stops the
-  runner and names the file; a malformed `state.json` is treated as absent by
+  runner and names the file; a malformed snapshot is treated as absent by
   discovery and reporting readers, with the reason available separately
   (`diagnoseRunSnapshot`), while execution refuses to select that run or fall
   back to a new one; a line
-  of the central history (`pipeline-history/runs.jsonl`,
-  `run/stats/history-schema.ts`) that fails its schema is skipped so one
-  truncated write never costs the whole file (`diagnoseHistoryEntry`); a
+  of the former central history (`pipeline-history/runs.jsonl`, read by its
+  import through `run/stats/history-schema.ts`) that fails its schema is skipped
+  so one truncated write never costs the whole file (`diagnoseHistoryEntry`); a
   malformed `pricing.json` is reported once by name and treated as absent
   (`shared/env/pricing.schema.ts`), because pricing is optional and the backends
-  that price from it must keep working without it; **no line of the run journal (`events.jsonl`,
+  that price from it must keep working without it; **no line of the run journal (`run_events`,
   `run/record/journal-schema.ts`) is ever discarded** — a reader classifies every
   line as `known`, `unknown` (a type outside the contract), `invalid` (a contracted type
   whose payload was refused, kept with its reason) or `skipped` (not an event at
@@ -572,9 +573,9 @@ therefore leaves either the previous valid file or a complete new one, and two
 concurrent writers never publish each other's half-written bytes. Logs and events remain useful even when a provider is killed before its final
 result event.
 
-The console report is the human-facing projection. The run-stats projector derives
-phase, model, profile, token, cost, and outcome facts without reading provider state.
-Pricing is optional; exact provider-reported cost wins over token estimation. One
+The console report is the human-facing projection. The figures the history sums
+(cost, tokens, elapsed time) are computed from the snapshot at each save, without
+reading provider state. Pricing is optional; exact provider-reported cost wins over token estimation. One
 rate table type (`ProjectPricing`) and one currency rule
 (`projectPricingForModel`, `contracts/pricing.ts`: a table in another currency
 than the dollar prices nothing) serve the runner and the history readers alike.
@@ -602,13 +603,14 @@ opening of a run, `--run` and the dashboard all ask it. It reads step statuses
 only: a composed node is `done` once its last child settled, and a skipped node
 is an operator's decision, whatever its orchestration state still lists.
 
-The layout of `runs/` — its pipeline directories, the `latest` link, the snapshot
-file name — is known only to `run/record/stores/run-storage.ts`. Readers ask it by
-intention: `latestRunDir` and `latestRunHolder` for the run the next invocation
-would resume, `listWorkItemRuns` for every run a work item holds,
-`composedRunDir` for where a composed child's run sits, `bindChildRunDir` to
-allocate and bind a child run, and `attemptCommandPath` for the command kept
-beside an attempt log.
+The storage of a run — its database rows, the `is_latest` flag, the lock and the
+log directory under `runs/<pipeline>/` — is known only to
+`run/record/stores/run-storage.ts` and the SQLite store it drives
+(`run/record/stores/sqlite-run-store.ts`, over `run/db/`). Readers ask it by
+intention: `resolveLatestRun` and `latestRunHolder` for the run the next
+invocation would resume, `listWorkItemRootRuns` for the runs a work item holds,
+`bindChildRunDir` to allocate and bind a child run, and `attemptCommandPath`
+for the command kept beside an attempt log.
 
 The run record — snapshot, journal, attempt logs, transitions, cost ledger and
 budget — is the `src/run/record/` module: code outside it imports

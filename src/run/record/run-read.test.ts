@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { forgetRun, readStoredRun, type SeedRunOptions, seedRun } from "../../../tests/runs-db.ts";
 import type { PersistedRun } from "../persisted.js";
-import { closeRun, isClosureCurrent, readClosureAt, reopenRun } from "./closure.js";
+import { closeRun, isClosureCurrent, reopenRun } from "./closure.js";
 import {
   hasWorkItemRuns,
   lastFeedEvent,
@@ -20,17 +21,37 @@ const DEAD_PID = 2147483646;
 
 const LOCATION = { cwd: "/nowhere", specPath: "work-items" };
 
+const JOURNAL = [
+  { ts: "2026-09-05T08:00:00.000Z", type: "step.attempt.started", stepId: "coder", attempt: 1, kind: "step" },
+  {
+    ts: "2026-09-05T08:05:00.000Z",
+    type: "step.attempt.finished",
+    stepId: "coder",
+    attempt: 1,
+    kind: "step",
+    status: "done",
+    control: { duration_ms: 4000, total_cost_usd: 0.4 },
+  },
+  { ts: "2026-09-05T08:05:01.000Z", type: "step.status.changed", stepId: "coder", status: "done" },
+  { ts: "2026-09-05T08:05:02.000Z", type: "not.a.contract.event" },
+];
+
 /** A runner that died with `coder` running. Its journal and feed run ahead of
- *  the snapshot: no reader may take a status or a figure from them. */
-function runningRun(state: Partial<PersistedRun> = {}): string {
+ *  the snapshot: no reader may take a status or a figure from them. Returns its
+ *  log directory, named after the run. */
+function runningRun(
+  state: Partial<PersistedRun> = {},
+  options: Pick<SeedRunOptions, "lock" | "events" | "rawState"> = { events: JOURNAL },
+): string {
   const dir = mkdtempSync(join(tmpdir(), "run-read-"));
-  writeFileSync(
-    join(dir, "state.json"),
-    JSON.stringify({
+  const runId = state.runId ?? basename(dir);
+  forgetRun(runId);
+  seedRun(
+    {
       schemaVersion: 2,
       name: "feature",
       pipeline: "feature",
-      runId: "r-1",
+      runId,
       status: "RUNNING",
       steps: [
         { id: "plan", status: "done", retries: 0 },
@@ -52,32 +73,14 @@ function runningRun(state: Partial<PersistedRun> = {}): string {
         { id: "review", status: "pending", retries: 0 },
       ],
       ...state,
-    }),
+    } as PersistedRun,
+    { cwd: dir, logDir: dir, ...options },
   );
-  const events = [
-    { ts: "2026-09-05T08:00:00.000Z", type: "step.attempt.started", stepId: "coder", attempt: 1, kind: "step" },
-    {
-      ts: "2026-09-05T08:05:00.000Z",
-      type: "step.attempt.finished",
-      stepId: "coder",
-      attempt: 1,
-      kind: "step",
-      status: "done",
-      control: { duration_ms: 4000, total_cost_usd: 0.4 },
-    },
-    { ts: "2026-09-05T08:05:01.000Z", type: "step.status.changed", stepId: "coder", status: "done" },
-    { ts: "2026-09-05T08:05:02.000Z", type: "not.a.contract.event" },
-  ];
-  writeFileSync(join(dir, "events.jsonl"), `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
   writeFileSync(
     join(dir, "feed.jsonl"),
     `${JSON.stringify({ ts: "2026-09-05T08:05:02.000Z", type: "agent.output", text: "a live-feed line" })}\n`,
   );
   return dir;
-}
-
-function lock(dir: string, pid: number): void {
-  writeFileSync(join(dir, "runner.lock"), JSON.stringify({ pid }));
 }
 
 const statuses = (state: PersistedRun | undefined) => state?.steps.map((step) => [step.id, step.status]);
@@ -89,8 +92,7 @@ const SNAPSHOT_STATUSES = [
 ];
 
 test("readRun: a run whose runner died is read from its snapshot as is, whatever its journal says", () => {
-  const dir = runningRun();
-  lock(dir, DEAD_PID);
+  const dir = runningRun({}, { events: JOURNAL, lock: { pid: DEAD_PID } });
 
   const run = readRun(dir, LOCATION);
 
@@ -101,13 +103,21 @@ test("readRun: a run whose runner died is read from its snapshot as is, whatever
 });
 
 test("readRun: a run a live runner holds is read from its snapshot", () => {
-  const dir = runningRun();
-  lock(dir, process.ppid);
+  const dir = runningRun({}, { lock: { pid: process.ppid } });
 
   const run = readRun(dir, LOCATION);
 
   expect(run).toMatchObject({ status: "RUNNING", interrupted: false });
   expect(statuses(run?.state)).toEqual(SNAPSHOT_STATUSES);
+});
+
+test("readRun: a composed child is held through the run that composed it", () => {
+  const parentDir = runningRun({}, { lock: { pid: process.ppid } });
+  const childDir = runningRun({ parentRunId: basename(parentDir) }, {});
+
+  expect(readRun(childDir, LOCATION)).toMatchObject({ status: "RUNNING", interrupted: false });
+  forgetRun(basename(parentDir));
+  expect(readRun(childDir, LOCATION)).toMatchObject({ status: "ABORTED", interrupted: true });
 });
 
 test("readRun: a run with a verdict reads its stored status", () => {
@@ -119,13 +129,8 @@ test("readRun: a run with a verdict reads its stored status", () => {
   expect(statuses(run?.state)?.[1]).toEqual(["coder", "running"]);
 });
 
-test("readRun and readRunHistory: an unreadable journal costs the timeline only", () => {
-  const dir = runningRun();
-  lock(dir, DEAD_PID);
-  const journal = join(dir, "events.jsonl");
-  // A directory in place of the file: reading it fails with something else than ENOENT.
-  rmSync(journal);
-  mkdirSync(journal);
+test("readRun and readRunHistory: a run without journal costs the timeline only", () => {
+  const dir = runningRun({}, { lock: { pid: DEAD_PID } });
 
   const run = readRun(dir, LOCATION);
   if (!run) throw new Error("fixture not readable");
@@ -137,17 +142,17 @@ test("readRun and readRunHistory: an unreadable journal costs the timeline only"
   expect(history.attempts.get("coder")).toMatchObject([{ attempt: 1, status: "running" }]);
 });
 
-test("readRun: a missing, corrupt or version 1 snapshot reads as no run", () => {
+test("readRun: a missing, malformed or version 1 snapshot reads as no run", () => {
   const dir = mkdtempSync(join(tmpdir(), "run-read-"));
   expect(readRun(dir, LOCATION)).toBeNull();
-  writeFileSync(join(dir, "state.json"), "{ not json");
-  expect(readRun(dir, LOCATION)).toBeNull();
+  expect(
+    readRun(runningRun({}, { rawState: JSON.stringify({ schemaVersion: 2, steps: "none" }) }), LOCATION),
+  ).toBeNull();
   expect(readRun(runningRun({ schemaVersion: 1 as never }), LOCATION)).toBeNull();
 });
 
 test("readListedRun: a snapshot listed without its directory has no holder", () => {
-  const dir = runningRun();
-  lock(dir, process.ppid);
+  const dir = runningRun({}, { lock: { pid: process.ppid } });
   const { state } = readRun(dir, LOCATION) ?? {};
   if (!state) throw new Error("fixture not readable");
 
@@ -181,21 +186,6 @@ test("lastFeedEvent: the last line of the feed, never the journal", () => {
   expect(lastFeedEvent(dir, 64 * 1024)).toBeUndefined();
 });
 
-function writeSnapshot(dir: string, state: Partial<PersistedRun>): void {
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      name: state.pipeline ?? "feature",
-      pipeline: state.pipeline ?? "feature",
-      status: "PASS",
-      steps: [{ id: "plan", status: "done", retries: 0 }],
-      ...state,
-    }),
-  );
-}
-
 function createProjectRun(
   cwd: string,
   ticketRelDir: string,
@@ -204,15 +194,19 @@ function createProjectRun(
   state: Partial<PersistedRun> = {},
   options: { latest?: boolean } = {},
 ): string {
-  const pipelineDir = join(cwd, "work-items", ticketRelDir, "runs", pipeline);
-  const runDir = join(pipelineDir, runId);
-  writeSnapshot(runDir, { pipeline, runId, ...state });
-  if (options.latest) {
-    const link = join(pipelineDir, "latest");
-    rmSync(link, { force: true });
-    symlinkSync(runId, link);
-  }
-  return runDir;
+  forgetRun(runId);
+  return seedRun(
+    {
+      schemaVersion: 2,
+      name: pipeline,
+      pipeline,
+      runId,
+      status: "PASS",
+      steps: [{ id: "plan", status: "done", retries: 0 }],
+      ...state,
+    },
+    { cwd, logDir: join(cwd, "work-items", ticketRelDir, "runs", pipeline, runId), latest: options.latest },
+  ).logDir;
 }
 
 test("readRun: populates logical identity, logDir, and hydrated closure", () => {
@@ -270,11 +264,17 @@ test("closeRun and reopenRun: write, remove, and stay idempotent when not closed
   expect(reopenRun(run)).toBe(false);
 
   const closure = closeRun(run, "bob", new Date("2026-09-05T11:00:00.000Z"));
-  expect(readClosureAt(dir)).toEqual(closure);
+  expect(readStoredRun(run.runId)?.closure).toEqual(closure);
 
   expect(reopenRun(run)).toBe(true);
-  expect(readClosureAt(dir)).toBeUndefined();
+  expect(readStoredRun(run.runId)?.closure).toBeUndefined();
   expect(reopenRun(run)).toBe(false);
+});
+
+test("closeRun refuses a run the database does not hold", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-read-unstored-"));
+  const state: PersistedRun = { name: "p", pipeline: "p", status: "FAIL", steps: [] };
+  expect(() => closeRun({ logDir: dir, state }, "bob")).toThrow("not in the runs database");
 });
 
 test("hasWorkItemRuns and listWorkItemLatestRuns: inspect and order latest runs across pipelines", () => {
@@ -299,7 +299,7 @@ test("hasWorkItemRuns and listWorkItemLatestRuns: inspect and order latest runs 
     { ticket: "PROJ-1", createdAt: "2026-09-05T12:00:00.000Z" },
     { latest: true },
   );
-  // Pipeline without a latest symlink is ignored by listWorkItemLatestRuns.
+  // A pipeline without a latest run is ignored by listWorkItemLatestRuns.
   createProjectRun(cwd, "PROJ-1", "qa", "r-qa-1", { ticket: "PROJ-1", updatedAt: "2026-09-05T15:00:00.000Z" });
 
   expect(hasWorkItemRuns(location, "PROJ-1")).toBe(true);
@@ -310,7 +310,7 @@ test("hasWorkItemRuns and listWorkItemLatestRuns: inspect and order latest runs 
     ["spec", "r-spec-1"],
   ]);
 
-  // Nested sub-US ticket resolves through resolveTicketDir.
+  // A sub-US ticket is its own key, whatever directory its runs live in.
   createProjectRun(
     cwd,
     "PROJ-1/US-01",
@@ -321,6 +321,9 @@ test("hasWorkItemRuns and listWorkItemLatestRuns: inspect and order latest runs 
   );
   expect(hasWorkItemRuns(location, "PROJ-1-01")).toBe(true);
   expect(listWorkItemLatestRuns(location, "PROJ-1-01").map((run) => run.runId)).toEqual(["r-us1"]);
+  // Another project with the same ticket sees none of them.
+  const elsewhere = { cwd: mkdtempSync(join(tmpdir(), "run-read-other-")), specPath: "work-items" };
+  expect(hasWorkItemRuns(elsewhere, "PROJ-1")).toBe(false);
 });
 
 test("listWorkItemRootRuns: excludes child runs and marks current on the newest latest run", () => {
@@ -408,6 +411,7 @@ test("readChildRun: resolves child runs on the same ticket and on another ticket
 
   expect(readChildRun(parent, { pipeline: "review" }, location)).toBeNull();
   expect(readChildRun(parent, { pipeline: "../escape", runId: "r-same-ticket" }, location)).toBeNull();
+  expect(readChildRun(parent, { pipeline: "review", runId: "../r-same-ticket" }, location)).toBeNull();
   expect(readChildRun(parent, { pipeline: "review", runId: "missing" }, location)).toBeNull();
 });
 

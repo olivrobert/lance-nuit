@@ -3,7 +3,7 @@
 // `dashboard-home/` (the server writes them when a verb is clicked); reading
 // them is a read-model concern because an item's group depends on it — a work
 // item whose runner was just spawned is "running" even before the runner has
-// written a single byte of `state.json`.
+// saved its first snapshot.
 
 import { openDashboardHome } from "../home/index.js";
 import type { ReadModelOptions } from "./projects.js";

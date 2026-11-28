@@ -1,12 +1,13 @@
-// The invariants of `state.json` as the only execution record (spec §8, S1–S11):
-// every transition saves the snapshot before its event, the journal is a trace no
+// The invariants of the snapshot as the only execution record (spec §8, S1–S11):
+// every transition commits its snapshot with its events, the journal is a trace no
 // decision reads, attempts live in the snapshot, a finished run is never written.
 
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { readRunRowOf, readRunState, readStoredEvents } from "../../../tests/runs-db.ts";
 import { buildPipelineContext } from "../../definition/pipeline/context.js";
 import { startLiveFeed } from "../../entry/composition/feed.js";
 import { NULL_RUN_OUTPUT } from "../../execution/run-output.js";
@@ -14,54 +15,52 @@ import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
 import { skipForOperatorSelection } from "../../execution/step/step-admission.js";
 import { executeRunSteps, stepLoopDeps } from "../../execution/step/step-loop.js";
 import type { PipelineContext } from "../../shared/language/context.js";
+import { appendRunEventRows, withRunsDb } from "../db/index.js";
 import type { RunJournalEvent } from "../journal.js";
 import type { PersistedRun } from "../persisted.js";
 import type { RunView } from "../run.js";
+import type { RunEventStore } from "../storage-ports.js";
 import { openAttempt, settleAttempt } from "./attempt-lifecycle.js";
 import { bindChildRunDir, declareChild, openOrchestration, recordChildStarted } from "./child-transitions.js";
 import { openRunLedger, runSpend } from "./cost-accounting.js";
 import { writable } from "./run.js";
-import { readRunEvents, readRunJournal } from "./run-journal.js";
+import { readRunJournal } from "./run-journal.js";
 import { readRun } from "./run-read.js";
 import { saveRun } from "./run-repository.js";
-import { readRunSnapshot } from "./run-snapshot.js";
 import { abortRun, finalizeRun, stopRun, updateStep } from "./run-transitions.js";
-import { FileRunEventStore } from "./stores/file-run-event-store.js";
-import { FileRunStateStore } from "./stores/file-run-state-store.js";
-import { resolveRunDir, runsLocationOf } from "./stores/run-storage.js";
+import { allocateRunDir, runsLocationOf } from "./stores/run-storage.js";
+import { SqliteRunStore } from "./stores/sqlite-run-store.js";
 
 type Write = string;
 
-class RecordingStateStore extends FileRunStateStore {
+/** Records each commit: its snapshot, then the events it carries. */
+class RecordingStore extends SqliteRunStore {
   constructor(
     context: PipelineContext,
-    ticket: string,
     readonly writes: Write[],
   ) {
-    super({ context, ticket, pipeline: "p" });
+    super({ context });
   }
 
-  override saveAt(run: PersistedRun, runDir: string): void {
-    this.writes.push("snapshot");
-    super.saveAt(run, runDir);
-  }
-}
-
-class RecordingEventStore extends FileRunEventStore {
-  constructor(
-    runDir: string,
-    readonly writes: Write[],
-    private readonly failing = false,
-  ) {
-    super({ runDir });
+  override saveAt(run: PersistedRun, logDir: string | null, events: readonly RunJournalEvent[] = []): void {
+    this.writes.push("snapshot", ...events.map((event) => event.type));
+    super.saveAt(run, logDir, events);
   }
 
   override append(runId: string, event: RunJournalEvent): void {
-    if (this.failing) throw new Error("journal unavailable");
     this.writes.push(event.type);
     super.append(runId, event);
   }
 }
+
+const FAILING_JOURNAL: RunEventStore = {
+  append: () => {
+    throw new Error("journal unavailable");
+  },
+  read: () => {
+    throw new Error("journal unavailable");
+  },
+};
 
 interface Fixture {
   root: string;
@@ -84,7 +83,12 @@ function fixture(body = ""): Fixture {
   .add(actionStep({ id: "b", name: "b", run: () => {}, describe: "b", rerunOnResume: true }))
   .build();`,
   );
-  return { root, ctx, path, ticket, dir: resolveRunDir("p", ticket, undefined, true, ctx) };
+  return { root, ctx, path, ticket, dir: allocateRunDir("p", ticket, ctx) };
+}
+
+function stores(f: Fixture, writes: Write[], failingJournal = false) {
+  const store = new RecordingStore(f.ctx, writes);
+  return { stateStore: store, eventStore: failingJournal ? FAILING_JOURNAL : store };
 }
 
 async function open(
@@ -98,14 +102,13 @@ async function open(
     runDir: f.dir,
     fresh: false,
     context: f.ctx,
-    stateStore: new RecordingStateStore(f.ctx, f.ticket, writes),
-    eventStore: new RecordingEventStore(f.dir, writes, options.failingJournal),
+    ...stores(f, writes, options.failingJournal),
     allowUnmetered: options.allowUnmetered,
     worktree: false,
   });
 }
 
-const snapshotOf = (dir: string) => readRunSnapshot(join(dir, "state.json"))!;
+const snapshotOf = (dir: string) => readRunState(dir)!;
 
 /** A run whose step `a` has a closed attempt and a fix attempt left `running`, as a
  *  runner killed mid-attempt leaves it. */
@@ -120,7 +123,7 @@ async function crashedRun(f: Fixture): Promise<RunView> {
   return run;
 }
 
-test("S1: every transition saves the snapshot before it journals its event", async () => {
+test("S1: every transition commits its snapshot with the events it journals", async () => {
   const f = fixture();
   const writes: Write[] = [];
   const { run } = await open(f, writes);
@@ -175,7 +178,6 @@ test("S1: a failing journal fails no transition, and the snapshot holds every tr
 
   const snapshot = snapshotOf(f.dir);
   expect(snapshot.steps[0]).toMatchObject({ status: "done", attempts: [{ attempt: 1, status: "done" }] });
-  expect(readRunEvents(f.dir)).toEqual([]);
 });
 
 test("S2/S8: without its journal, or with an unreadable one, a run reads and resumes the same", async () => {
@@ -183,12 +185,13 @@ test("S2/S8: without its journal, or with an unreadable one, a run reads and res
   await crashedRun(f);
   const reference = readRun(f.dir, runsLocationOf(f.ctx))!;
 
-  rmSync(join(f.dir, "events.jsonl"));
+  const runId = reference.runId;
+  withRunsDb({}, (db) => db.query("DELETE FROM run_events WHERE run_id = ?").run(runId));
   const withoutJournal = readRun(f.dir, runsLocationOf(f.ctx))!;
   expect(withoutJournal.state).toEqual(reference.state);
   expect(withoutJournal.status).toBe(reference.status);
 
-  mkdirSync(join(f.dir, "events.jsonl"));
+  withRunsDb({}, (db) => appendRunEventRows(db, runId, [{ ts: "t", type: "x", payloadJson: "{broken" }]));
   const unreadable = readRun(f.dir, runsLocationOf(f.ctx))!;
   expect(unreadable.state).toEqual(reference.state);
   expect(readRunJournal(f.dir).entries).toEqual([]);
@@ -290,8 +293,8 @@ test("S7/S10: a PASS run is opened read-only, never written, and refuses any sav
   const { run } = await open(f);
   for (const step of run.steps) updateStep(run, step, "done");
   finalizeRun(run);
-  const bytes = readFileSync(join(f.dir, "state.json"), "utf-8");
-  const journal = readFileSync(join(f.dir, "events.jsonl"), "utf-8");
+  const bytes = readRunRowOf(f.dir)?.stateJson;
+  const journal = readStoredEvents(f.dir);
 
   const writes: Write[] = [];
   const reopened = await open(f, writes);
@@ -300,8 +303,8 @@ test("S7/S10: a PASS run is opened read-only, never written, and refuses any sav
   expect(writes).toEqual([]);
   expect(() => saveRun(writable(reopened.run))).toThrow(/never written again/);
   expect(() => updateStep(reopened.run, reopened.run.steps[0]!, "running")).toThrow(/never written again/);
-  expect(readFileSync(join(f.dir, "state.json"), "utf-8")).toBe(bytes);
-  expect(readFileSync(join(f.dir, "events.jsonl"), "utf-8")).toBe(journal);
+  expect(readRunRowOf(f.dir)?.stateJson).toBe(bytes);
+  expect(readStoredEvents(f.dir)).toEqual(journal);
 });
 
 test("S9: the journal holds contract events only; the run's feed is feed.jsonl", async () => {
@@ -390,7 +393,7 @@ test("S9: a real backend stream reaches the feed alone; the journal reads withou
     unknown: 0,
   });
   expect(readFileSync(join(f.dir, "feed.jsonl"), "utf-8")).toContain("Order.php");
-  expect(readFileSync(join(f.dir, "events.jsonl"), "utf-8")).not.toContain("Order.php");
+  expect(JSON.stringify(journal.entries)).not.toContain("Order.php");
 });
 
 test("A3: a step the selection set aside, aborted earlier, neither decides the verdict nor drops the stop", async () => {

@@ -1,19 +1,14 @@
-// Non-regression on real-shaped `runs.jsonl` lines.
+// Non-regression on real-shaped lines of the former `runs.jsonl`.
 //
-// `readHistory` is the one boundary that must never throw: the sink keeps lines
-// it could not finish writing, so a single truncated write may not cost the
-// whole file. These fixtures pin that policy line by line — a modern entry, one
-// predating the newer fields, a corrupted one, one carrying a key this release
-// does not know, and a child run.
+// `parseHistoryLines` is the boundary the import reads the file through, and it
+// must never throw: the former writer kept lines it could not finish writing, so
+// a single truncated write may not cost the whole file. These fixtures pin that
+// policy line by line — a modern entry, one predating the newer fields, a
+// corrupted one, one carrying a key this release does not know, and a child run.
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { readHistory } from "./history-reader.js";
-import { summarizeHistory } from "./history-runs.js";
-import { diagnoseHistoryEntry } from "./history-schema.js";
+import { diagnoseHistoryEntry, parseHistoryLines } from "./history-schema.js";
 
-/** A complete line as the current projector writes it. */
+/** A complete line as the last projector wrote it. */
 const MODERN = {
   schemaVersion: 1,
   runId: "20260210-093000-feature",
@@ -96,32 +91,26 @@ const CHILD = {
   costUsd: 0.1,
 };
 
-function historyRoot(lines: readonly string[]): string {
-  const projRoot = mkdtempSync(join(tmpdir(), "history-fixtures-"));
-  const dir = join(projRoot, ".lance-nuit", "pipeline-history");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "runs.jsonl"), `${lines.join("\n")}\n`);
-  return projRoot;
-}
+const historyText = (lines: readonly string[]): string => `${lines.join("\n")}\n`;
 
-const FIXTURE_ROOT = () =>
-  historyRoot([
+const FIXTURE = () =>
+  historyText([
     JSON.stringify(MINIMAL),
     JSON.stringify(MODERN),
-    // Truncated write: the sink keeps the fragment, the reader must step over it.
+    // Truncated write: the writer kept the fragment, the parser must step over it.
     '{"schemaVersion":1,"runId":"20260210-094500-fea',
     JSON.stringify(CHILD),
     JSON.stringify(FUTURE),
   ]);
 
-test("readHistory: every well-formed line survives, the truncated one does not", () => {
-  const entries = readHistory(FIXTURE_ROOT());
+test("parseHistoryLines: every well-formed line survives in file order, the truncated one does not", () => {
+  const entries = parseHistoryLines(FIXTURE());
 
-  expect(entries.map((entry) => entry.runId)).toEqual([FUTURE.runId, CHILD.runId, MODERN.runId, MINIMAL.runId]);
+  expect(entries.map((entry) => entry.runId)).toEqual([MINIMAL.runId, MODERN.runId, CHILD.runId, FUTURE.runId]);
 });
 
-test("readHistory: an entry predating a field stays readable and keeps its absent fields absent", () => {
-  const minimal = readHistory(FIXTURE_ROOT()).find((entry) => entry.runId === MINIMAL.runId);
+test("parseHistoryLines: an entry predating a field stays readable and keeps its absent fields absent", () => {
+  const minimal = parseHistoryLines(FIXTURE()).find((entry) => entry.runId === MINIMAL.runId);
 
   expect(minimal).toBeDefined();
   expect(minimal?.pipeline).toBe("bugfix");
@@ -130,14 +119,14 @@ test("readHistory: an entry predating a field stays readable and keeps its absen
   expect(minimal?.totals).toEqual({ in: 10, out: 5, cacheRead: 0, cacheWrite: 0 });
 });
 
-test("readHistory: a key this release does not know is preserved, not stripped", () => {
-  const future = readHistory(FIXTURE_ROOT()).find((entry) => entry.runId === FUTURE.runId);
+test("parseHistoryLines: a key this release does not know is preserved, not stripped", () => {
+  const future = parseHistoryLines(FIXTURE()).find((entry) => entry.runId === FUTURE.runId);
 
   expect((future as Record<string, unknown> | undefined)?.reviewVerdict).toEqual(FUTURE.reviewVerdict);
 });
 
-test("readHistory: a line that names no run is skipped, never thrown", () => {
-  const projRoot = historyRoot([
+test("parseHistoryLines: a line that names no run is skipped, never thrown", () => {
+  const text = historyText([
     JSON.stringify(MODERN),
     JSON.stringify({ ...MODERN, runId: "", pipeline: "feature" }),
     JSON.stringify({ ...MODERN, runId: 42 }),
@@ -145,13 +134,13 @@ test("readHistory: a line that names no run is skipped, never thrown", () => {
     "null",
   ]);
 
-  expect(readHistory(projRoot).map((entry) => entry.runId)).toEqual([MODERN.runId]);
+  expect(parseHistoryLines(text).map((entry) => entry.runId)).toEqual([MODERN.runId]);
 });
 
-test("readHistory: a value this release does not know reads as absent, the line survives", () => {
+test("parseHistoryLines: a value this release does not know reads as absent, the line survives", () => {
   // A newer runner may write a status or a counter shape this reader has never
   // seen; dropping the line would silently under-report the spend.
-  const projRoot = historyRoot([
+  const text = historyText([
     JSON.stringify({ ...MODERN, runId: "new-status", status: "CANCELLED", costUsd: 3 }),
     JSON.stringify({ ...MODERN, runId: "bad-totals", totals: "1000" }),
     JSON.stringify({
@@ -160,7 +149,7 @@ test("readHistory: a value this release does not know reads as absent, the line 
       phases: { coder: { ...MODERN.phases.coder, usageStatus: "weird" } },
     }),
   ]);
-  const entries = readHistory(projRoot);
+  const entries = parseHistoryLines(text);
   const byId = Object.fromEntries(entries.map((entry) => [entry.runId, entry]));
 
   expect(Object.keys(byId).sort()).toEqual(["bad-phase-status", "bad-totals", "new-status"]);
@@ -170,17 +159,6 @@ test("readHistory: a value this release does not know reads as absent, the line 
   expect(byId["bad-totals"]?.totals).toBeUndefined();
   expect(byId["bad-phase-status"]?.phases?.coder?.usageStatus).toBeUndefined();
   expect(byId["bad-phase-status"]?.phases?.coder?.tokens).toEqual(MODERN.phases.coder.tokens);
-});
-
-test("summarizeHistory: children are excluded from the totals but counted as skipped", () => {
-  const { runs, aggregate } = summarizeHistory({ cwd: FIXTURE_ROOT(), specPath: ".lance-nuit/work-items" });
-
-  expect(runs.map((run) => run.entry.runId)).toEqual([FUTURE.runId, MODERN.runId, MINIMAL.runId]);
-  expect(aggregate.childrenSkipped).toBe(1);
-  expect(aggregate.byStatus).toEqual({ PASS: 2, FAIL: 1 });
-  expect(aggregate.costUsd).toBeCloseTo(1.25, 10);
-  // The minimal line carries no cost: it is unpriced, not free.
-  expect(aggregate.costMissing).toBe(1);
 });
 
 test("diagnoseHistoryEntry: names the offending field, and stays silent on a valid line", () => {

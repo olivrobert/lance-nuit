@@ -8,12 +8,13 @@
 
 import { expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Pipeline } from "../../definition/definition.ts";
 import { buildPipelineContext } from "../../definition/pipeline/context.ts";
 import { parseRunnerArgs } from "../../entry/cli/parse.ts";
+import { listScans, resolveProjectRoot, withRunsDb } from "../../run/db/index.ts";
 import { SqliteScanStore } from "../../run/index.ts";
 import type { ScanRecord } from "../../run/scan-record.ts";
 import type { ScanStore } from "../../run/storage-ports.ts";
@@ -24,7 +25,6 @@ import {
 } from "../../work-items/providers/fake.ts";
 import { DispatchAbort } from "./abort.ts";
 import type { DispatchEnv } from "./dispatch-strategy.ts";
-import { FileScanStore, scansDir } from "./file-scan-store.ts";
 import { type DispatchDeps, runDispatch } from "./loop.ts";
 import { resolveScanLimit, scanStrategy } from "./scan.ts";
 
@@ -602,95 +602,36 @@ test("without a scan query the gateway request carries none", async () => {
   expect(gateway.calls[0]).toEqual({ op: "findCandidates" });
 });
 
-test("default scan store writes to both FileScanStore and SqliteScanStore", async () => {
+test("default scan store writes the record to the runs database", async () => {
   const cwd = projectRoot();
   const { env } = scanEnv({ cwd, seed: bugTodoItems(1) });
   env.scanStore = undefined;
 
-  const sqliteWrites: ScanRecord[] = [];
-  const originalWrite = SqliteScanStore.prototype.write;
-  const spy = spyOn(SqliteScanStore.prototype, "write").mockImplementation(function (
-    this: SqliteScanStore,
-    record: ScanRecord,
-  ) {
-    sqliteWrites.push(structuredClone(record));
-    return originalWrite.call(this, record);
-  });
+  const { result } = await captureLogs(() =>
+    runDispatch(scanWithoutCheckout, env, deps({ classify: () => ({ outcome: "fixed", runId: "run-1" }) })),
+  );
+  expect(result).toBe(0);
 
-  try {
-    const { result, output } = await captureLogs(() =>
-      runDispatch(scanWithoutCheckout, env, deps({ classify: () => ({ outcome: "fixed", runId: "run-1" }) })),
-    );
-    expect(result).toBe(0);
-    expect(output).not.toContain("SQLite scan");
-
-    const files = readdirSync(scansDir(cwd));
-    expect(files).toHaveLength(1);
-    const jsonRecord = JSON.parse(readFileSync(join(scansDir(cwd), files[0] as string), "utf-8")) as ScanRecord;
-    expect(jsonRecord.finishedAt).not.toBeNull();
-    expect(jsonRecord.tickets["PROJ-1"]).toMatchObject({ state: "done", outcome: "fixed", runId: "run-1" });
-
-    expect(sqliteWrites.length).toBeGreaterThanOrEqual(5);
-    expect(sqliteWrites.at(-1)).toEqual(jsonRecord);
-  } finally {
-    spy.mockRestore();
-  }
+  const scans = withRunsDb({}, (db) => listScans(db, resolveProjectRoot(cwd)));
+  expect(scans).toHaveLength(1);
+  expect(scans[0]?.record.finishedAt).not.toBeNull();
+  expect(scans[0]?.record.tickets["PROJ-1"]).toMatchObject({ state: "done", outcome: "fixed", runId: "run-1" });
 });
 
-test("default scan store isolates SQLite mirror failures from FileScanStore and warns once", async () => {
+test("a scan record the database refuses is reported once and the scan goes on", async () => {
   const cwd = projectRoot();
   const { env } = scanEnv({ cwd, seed: bugTodoItems(1) });
   env.scanStore = undefined;
 
   const spy = spyOn(SqliteScanStore.prototype, "write").mockImplementation(() => {
-    throw new Error("sqlite mirror busy");
+    throw new Error("database is locked");
   });
 
   try {
     const { result, output } = await captureLogs(() => runDispatch(scanWithoutCheckout, env, deps()));
     expect(result).toBe(0);
-
-    const files = readdirSync(scansDir(cwd));
-    expect(files).toHaveLength(1);
-    const jsonRecord = JSON.parse(readFileSync(join(scansDir(cwd), files[0] as string), "utf-8")) as ScanRecord;
-    expect(jsonRecord.finishedAt).not.toBeNull();
-    expect(jsonRecord.tickets["PROJ-1"]?.state).toBe("done");
-
-    const warnings = output.split("\n").filter((line) => line.includes("SQLite scan record mirror failed"));
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("sqlite mirror busy");
+    expect(output).toContain("database is locked");
   } finally {
     spy.mockRestore();
-  }
-});
-
-test("default scan store isolates FileScanStore failures from SqliteScanStore", async () => {
-  const cwd = projectRoot();
-  const { env } = scanEnv({ cwd, seed: bugTodoItems(1) });
-  env.scanStore = undefined;
-
-  const fileSpy = spyOn(FileScanStore.prototype, "write").mockImplementation(() => {
-    throw new Error("disk full");
-  });
-  const sqliteWrites: ScanRecord[] = [];
-  const originalWrite = SqliteScanStore.prototype.write;
-  const sqliteSpy = spyOn(SqliteScanStore.prototype, "write").mockImplementation(function (
-    this: SqliteScanStore,
-    record: ScanRecord,
-  ) {
-    sqliteWrites.push(structuredClone(record));
-    return originalWrite.call(this, record);
-  });
-
-  try {
-    const { result, output } = await captureLogs(() => runDispatch(scanWithoutCheckout, env, deps()));
-    expect(result).toBe(0);
-    expect(output).toContain("disk full");
-    expect(sqliteWrites.length).toBeGreaterThanOrEqual(5);
-    expect(sqliteWrites.at(-1)?.finishedAt).not.toBeNull();
-    expect(sqliteWrites.at(-1)?.tickets["PROJ-1"]?.state).toBe("done");
-  } finally {
-    fileSpy.mockRestore();
-    sqliteSpy.mockRestore();
   }
 });

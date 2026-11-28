@@ -181,7 +181,7 @@ test("reporter writes to an injected destination", () => {
   );
 
   expect(writes).toHaveLength(1);
-  expect(writes[0]).toContain("stats   ./.lance-nuit/pipeline-history/runs.jsonl");
+  expect(writes[0]).toContain("stats  ./.lance-nuit/pipeline-history/runs.jsonl");
 });
 
 test("an unpriced attempt turns the budget line into a warning", () => {

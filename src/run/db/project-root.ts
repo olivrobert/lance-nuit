@@ -86,3 +86,18 @@ export function resolveProjectRoot(cwd: string = process.cwd()): string {
 
   return canonicalPath(cwd);
 }
+
+// Memo of a stable computation keyed by its input: every save and read of a run
+// resolves its project, and `git` costs milliseconds each time.
+const projectRoots = new Map<string, string>();
+
+/** `resolveProjectRoot`, computed once per process for each `cwd`. */
+export function cachedProjectRoot(cwd: string): string {
+  const key = resolve(cwd);
+  let root = projectRoots.get(key);
+  if (root === undefined) {
+    root = resolveProjectRoot(key);
+    projectRoots.set(key, root);
+  }
+  return root;
+}

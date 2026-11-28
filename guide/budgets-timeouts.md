@@ -371,7 +371,7 @@ outside it. A run's `total_control` and `total_usage` remain derived values,
 recomputed from the steps when a run is finalized or aborted, and dropped by
 every charge that reaches the run — an attempt to the ledger or a child
 reconciliation — before the snapshot that follows it, so the persisted totals
-always match the steps. `state.json` is the only record a resume reads
+always match the steps. The run snapshot is the only record a resume reads
 ([persistence](persistence.md#which-record-is-authoritative)).
 
 Every site about to spend asks one gate, `costGate`

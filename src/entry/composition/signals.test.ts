@@ -1,21 +1,20 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { loadOrCreateRun } from "../../execution/step/load-or-create-run.ts";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { readRunJson, readRunState, readStoredEvents } from "../../../tests/runs-db.ts";
 import { buildPipelineContext } from "../../definition/pipeline/context.ts";
 import { NULL_RUN_OUTPUT } from "../../execution/run-output.ts";
-import { readRunEvents } from "../../run/record/run-journal.ts";
 import { resumeDecision } from "../../run/record/run-predicates.ts";
-import { readRunSnapshot } from "../../run/record/run-snapshot.ts";
 import { executeRunSteps } from "../../execution/step/step-loop.ts";
 
 // An interruption is the one code path that cannot be exercised in-process: the
 // handler installed by `installChildKillHandlers` must receive a real signal,
 // persist the run synchronously, and exit. Everything after it — that a resume
-// replays no completed step — is asserted on the bytes that child left on disk.
+// replays no completed step — is asserted on what that child left in the runs database.
 //
 // The child runs under `process.execPath`, so this also pins that the runtime
 // executing the runner delivers SIGINT/SIGTERM to a JavaScript handler and lets
@@ -96,7 +95,9 @@ async function interruptRunner(
   stopSource?: (root: string) => string,
 ): Promise<Interrupted> {
   const root = mkdtempSync(join(tmpdir(), `signals-${signal.toLowerCase()}-`));
-  const runDir = join(root, "run");
+  // An explicit run directory is named after its run id, which the runs
+  // database shares across the suite: one per test.
+  const runDir = join(root, basename(root));
   const pipelinePath = pipelineFile(root);
   const { RUNNER_LIVE_FEED: _ignored, ...env } = process.env;
   const child = spawn(process.execPath, ["-e", childSource(root, runDir, pipelinePath, stopSource?.(root))], {
@@ -139,10 +140,9 @@ test("a real SIGTERM during a step persists the abort and leaves a resumable run
   expect(signal).toBeNull();
   expect(exitCode).toBe(143);
 
-  const raw = readFileSync(join(runDir, "state.json"), "utf8");
-  // A snapshot written by a dying process must be complete, not half a file.
-  expect(() => JSON.parse(raw)).not.toThrow();
-  const snapshot = readRunSnapshot(join(runDir, "state.json"))!;
+  // A snapshot written by a dying process must be complete and readable.
+  expect(() => readRunJson(runDir)).not.toThrow();
+  const snapshot = readRunState(runDir)!;
   expect(snapshot.status).toBe("ABORTED");
   expect(snapshot.steps.map((step) => step.status)).toEqual(["done", "aborted", "pending"]);
   expect(snapshot.outcome).toMatchObject({ phase: "b", resumable: true });
@@ -151,7 +151,7 @@ test("a real SIGTERM during a step persists the abort and leaves a resumable run
   // The interrupted attempt is closed, not left open: a resume that found it
   // `running` would either replay a step it cannot account for, or settle it a
   // second time.
-  const events = readRunEvents(runDir);
+  const events = readStoredEvents(runDir);
   const started = events.filter((event) => event.type === "step.attempt.started");
   const finished = events.filter((event) => event.type === "step.attempt.finished");
   expect(started).toHaveLength(1);
@@ -201,7 +201,7 @@ test("a real SIGINT is the same durable stop, with the Ctrl+C exit code", async 
 
   expect(signal).toBeNull();
   expect(exitCode).toBe(130);
-  const snapshot = readRunSnapshot(join(runDir, "state.json"))!;
+  const snapshot = readRunState(runDir)!;
   expect(snapshot.status).toBe("ABORTED");
   expect(String(snapshot.outcome?.reason)).toContain("SIGINT");
   expect(snapshot.steps.map((step) => step.status)).toEqual(["done", "aborted", "pending"]);
@@ -222,7 +222,7 @@ const stop = {
   expect(signal).toBeNull();
   expect(exitCode).toBe(143);
   expect(existsSync(join(root, "stopped"))).toBe(true);
-  expect(readRunSnapshot(join(runDir, "state.json"))!.status).toBe("ABORTED");
+  expect(readRunState(runDir)!.status).toBe("ABORTED");
 }, 30_000);
 
 test("a signal during a stop already in progress neither kills it nor exits", async () => {
@@ -244,7 +244,7 @@ process.on("SIGINT", () => setTimeout(() => process.exit(7), 200));`,
   expect(exitCode).toBe(7);
   expect(stderr).toContain("press Ctrl+C again to skip");
   expect(existsSync(join(root, "skipped"))).toBe(false);
-  expect(readRunSnapshot(join(runDir, "state.json"))!.status).not.toBe("ABORTED");
+  expect(readRunState(runDir)!.status).not.toBe("ABORTED");
 }, 30_000);
 
 test("a signal never rewrites a run that already carries its verdict, a failed one included", async () => {
@@ -262,8 +262,8 @@ const stop = { run: () => Promise.resolve(), inProgress: () => false, skip: () =
   );
 
   expect(exitCode).toBe(130);
-  const snapshot = readRunSnapshot(join(runDir, "state.json"))!;
+  const snapshot = readRunState(runDir)!;
   expect(snapshot.status).toBe("FAIL");
   expect(snapshot.outcome?.phase).toBe("b");
-  expect(readRunEvents(runDir).some((event) => event.type === "run.aborted")).toBe(false);
+  expect(readStoredEvents(runDir).some((event) => event.type === "run.aborted")).toBe(false);
 }, 30_000);

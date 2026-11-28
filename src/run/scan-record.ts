@@ -1,10 +1,10 @@
 //
 // Durable outcome of one `--scan` dispatch. Shapes only: writing and reading are
-// `execution/dispatch/file-scan-store.ts`, and the transitions are recorded by
+// `run/db/sqlite-scan-store.ts`, and the transitions are recorded by
 // `execution/dispatch/scan.ts`.
 //
 // A scan is not a run: the dispatch parent owns no run directory and no
-// `events.jsonl`, so nothing else durable records a deferred ticket (beyond
+// journal, so nothing else durable records a deferred ticket (beyond
 // `--limit`) or one never started after an interruption. This record is the
 // machine-readable answer, written at every transition rather than once at the
 // end: with a single closing write, three finished tickets followed by a crash

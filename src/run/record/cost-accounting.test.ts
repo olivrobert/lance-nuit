@@ -10,12 +10,12 @@
 // caller can reach them.
 
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readRunJson } from "../../../tests/runs-db.ts";
 import type { StepControl, StepUsage } from "../../contracts/backends.js";
 import type { PersistedAttempt, PersistedPipelineChildRef } from "../persisted.js";
-import type { Run, RunStep } from "./run.js";
 import type { RunBudget } from "./budget.js";
 import {
   aggregateControl,
@@ -28,6 +28,7 @@ import {
   runUsage,
   stepProvesUnpricedSpend,
 } from "./cost-accounting.js";
+import type { Run, RunStep } from "./run.js";
 import { readRunEvents } from "./run-journal.js";
 
 function makeRun(steps: RunStep[] = []): Run {
@@ -292,7 +293,7 @@ test("chargeChildReconciliation: a child is charged once, by difference", () => 
   // The reference remembers the three figures already charged, not only the dollars.
   expect(ref).toMatchObject({ accountedCostUsd: 1.5, accountedDurationMs: 40, accountedUsage: { output_tokens: 200 } });
   // Saved before the reconciliation event: the snapshot alone holds the charge.
-  const saved = JSON.parse(readFileSync(join(parent.run_dir, "state.json"), "utf-8"));
+  const saved = readRunJson(parent.run_dir);
   expect(saved.steps[0].control.total_cost_usd).toBeCloseTo(1.5, 8);
 
   // The resumed child re-reports its whole history: the delta is zero and nothing

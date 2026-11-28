@@ -1,6 +1,6 @@
 //
-// Entry of the run record: a run's snapshot (`state.json`), its journal
-// (`events.jsonl`), its attempt logs and closure file, the transitions that
+// Entry of the run record: a run's snapshot, journal, lock and closure (rows of
+// the runs database), its attempt logs and feed (files), the transitions that
 // change them, and the cost ledger and budget kept inside the run. Code outside
 // this folder imports this file only (`module-run-record-entry-only` in
 // `.dependency-cruiser.cjs`); the other files are internals.
@@ -57,10 +57,13 @@ export {
 // report, the history, the dashboard and the statistics read the same figures.
 export { measuredTokens } from "./cost-figures.js";
 export { costGate, inheritChildBudgetStop, ledgerStops } from "./cost-stop-events.js";
-// Run locations, selection and the run lock. The layout of `runs/` (its
-// directories, the `latest` link, the snapshot file) is known only below: a
-// reader asks for a run by what it wants, never by a path it builds.
+// Run locations, selection and the run lock. The layout of `runs/` and the
+// `latest` selection are known only below: a reader asks for a run by what it
+// wants, never by a path it builds.
 export { type RunJournalReport, readRunJournal, relativeRunPath } from "./run-journal.js";
+export { type RunMetrics, runMetrics } from "./run-metrics.js";
+// The snapshot parser the import of the former run files and of runs bundles judges each state with.
+export { diagnoseRunSnapshotText, type RunSnapshotDiagnostic, readRunSnapshotDiagnostic } from "./run-snapshot.js";
 // Opening a run: its directory selected, its snapshot restored with the journal
 // or a new run created, and every write that does, under the definition and
 // selection the caller's policy gives. The stores also serve as ports: the
@@ -158,14 +161,13 @@ export {
   recordUnavailableSource,
   refundRetry,
 } from "./step-bookkeeping.js";
-export { FileRunEventStore, runEventsFilePath, runFeedFilePath } from "./stores/file-run-event-store.js";
+export { runFeedFilePath } from "./stores/file-run-event-store.js";
 export { FileRunLogStore } from "./stores/file-run-log-store.js";
-export { createRunStateStore } from "./stores/file-run-state-store.js";
 export {
+  createRunStateStore,
   latestRunHolder,
-  listWorkItemRuns,
   type RunsLocation,
-  runSnapshotFile,
+  recordOriginOf,
   runsLocationOf,
   wouldResumeLatest,
 } from "./stores/run-storage.js";

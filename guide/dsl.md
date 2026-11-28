@@ -313,7 +313,7 @@ explicitly allows them and/or retries a transiently failed read.
 ## Pipeline composition
 
 `runPipeline` and `forEachPipeline` create orchestration nodes, never shell
-commands. Each call has its own `state.json`, `runId`, and events; the parent
+commands. Each call has its own snapshot, `runId`, and events; the parent
 snapshot keeps each child's link, status, and `accountedCostUsd`. A loop is
 sequential, stops at the first failure, runs `afterEach` after the corresponding
 child, and runs `afterAll` only when the entire loop succeeds.

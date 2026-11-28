@@ -1,7 +1,6 @@
 ---
 paths:
   - "src/run/record/stores/file-*.ts"
-  - "src/execution/dispatch/file-scan-store.ts"
   - "src/work-items/store/file-*.ts"
 exclude:
   - "src/run/record/stores/*.test.ts"
@@ -10,7 +9,7 @@ exclude:
 
 # Constraints — File-backed stores
 
-Scope: `src/run/record/stores/file-*.ts`, `src/execution/dispatch/file-scan-store.ts` and `src/work-items/store/file-*.ts` matching `Class `File*Store` / `File*Catalog` implementing a persistence port, owning reads and writes of one on-disk artifact.`.
+Scope: `src/run/record/stores/file-*.ts` and `src/work-items/store/file-*.ts` matching `Class `File*Store` / `File*Catalog` implementing a persistence port, owning reads and writes of one on-disk artifact.`.
 
 Tooling checked: `biome.json`, `eslint.config.mjs`, `tsconfig.json`, `package.json`. None of the rules below are covered by this tooling.
 

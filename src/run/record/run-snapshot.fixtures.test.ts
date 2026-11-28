@@ -5,13 +5,14 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { RunStatus } from "../persisted.js";
+import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { forgetRun, seedRun } from "../../../tests/runs-db.ts";
 import { buildPipelineContext } from "../../definition/pipeline/context.js";
 import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
+import type { PersistedRun, RunStatus } from "../persisted.js";
 import { pendingSteps, resumeDecision } from "./run-predicates.js";
 import { diagnoseRunSnapshot, isRunSnapshot, readRunSnapshot } from "./run-snapshot.js";
-import { resolveRunDir } from "./stores/run-storage.js";
-import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { pipelineRunsDir } from "./stores/run-storage.js";
 
 const FIXTURES = fileURLToPath(new URL("../../../tests/fixtures/state/", import.meta.url));
 
@@ -79,8 +80,12 @@ test("run snapshot fixtures: a real resume through loadOrCreateRun reads a snaps
   .build();`,
   );
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "QUALITY" });
-  const dir = resolveRunDir("quality", "QUALITY", undefined, true, ctx);
-  writeSnapshot(dir, raw);
+  const runId = raw.runId as string;
+  forgetRun(runId);
+  const { logDir: dir } = seedRun(raw as unknown as PersistedRun, {
+    cwd: root,
+    logDir: join(pipelineRunsDir("quality", "QUALITY", ctx), runId),
+  });
 
   const { run } = await loadOrCreateRun({
     pipelinePath,

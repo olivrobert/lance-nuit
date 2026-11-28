@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Run, RunStep } from "./run.js";
+import { readRunState } from "../../../tests/runs-db.ts";
 import { openAttempt, settleAttempt } from "./attempt-lifecycle.js";
 import type { RunBudget } from "./budget.js";
+import type { Run, RunStep } from "./run.js";
 import { readRunEvents } from "./run-journal.js";
-import { readRunSnapshot } from "./run-snapshot.js";
 import { makeRunStep } from "./run-step.js";
 import { abortRun, reportLiveCost } from "./run-transitions.js";
 
@@ -32,9 +32,7 @@ test("openAttempt: registers, persists and journals the attempt before anything 
   expect(opened.attempt).toMatchObject({ attempt: 1, kind: "fix", status: "running" });
   expect(opened.logPath).toBe(join(run.run_dir, "steps/a/attempt-001/output.log"));
   expect(readRunEvents(run.run_dir).map((event) => event.type)).toEqual(["step.attempt.started"]);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.steps[0]?.attempts).toMatchObject([
-    { attempt: 1, kind: "fix", status: "running" },
-  ]);
+  expect(readRunState(run.run_dir)?.steps[0]?.attempts).toMatchObject([{ attempt: 1, kind: "fix", status: "running" }]);
 });
 
 test("settleAttempt: a result arriving after the signal handler closed the attempt changes nothing", () => {

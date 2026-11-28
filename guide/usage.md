@@ -194,7 +194,7 @@ a morning reader goes through it:
 - **Needs you**: runs stopped for a decision, then technical failures;
 - **Running**: runs in progress.
 
-**Running** holds only a run a live runner holds (its `runner.lock` names a
+**Running** holds only a run a live runner holds (its `run_locks` row names a
 live process; a composed child takes no lock of its own and is held by the run
 that composed it, up to the root) or a dashboard launch still alive. A run whose snapshot still
 says `RUNNING` but whose runner died without a verdict (crash, `kill -9`,
@@ -359,7 +359,7 @@ The **Run** tab shows where the time and the money went:
   directory, unless the run's report lists its own screenshots. A `summary.md`
   or `report.md` next to the images opens in the Files tab.
 
-The run's cost and each step's cost come from the run's `state.json`, the
+The run's cost and each step's cost come from the run's snapshot, the
 ledger the budget is enforced against; the tab never sums them. The attempts,
 their times and the waits come from the run journal, read on request by
 `GET /api/items/<project>/<ticket>/journey` while the tab is shown: the
@@ -502,12 +502,10 @@ The cards above the table describe the rows on screen:
 
 A mean or median counts only the tickets that have a cost.
 
-The runs are the ones `lancenuit stats` reads, at the same amounts: each from
-its snapshot while it still reads, and from its line in
-`.lance-nuit/pipeline-history/runs.jsonl` once it is gone — its directory or
-work item deleted, or written in a snapshot format this release no longer
-reads ([persistence](persistence.md#statistics-and-retention)). Such a run is
-marked `history` and filtered by the **history** source; its line holds no
+The runs are the ones `lancenuit stats` reads from the runs database, at the
+same amounts ([persistence](persistence.md#statistics-and-retention)). A run
+imported from the former `.lance-nuit/pipeline-history/runs.jsonl` without its
+snapshot is marked `history` and filtered by the **history** source; it holds no
 active time and no step statuses, so it shows neither and never reaches a
 handover.
 
@@ -515,7 +513,7 @@ How a ticket is summed:
 
 - only root runs count. A composed child's cost is already in its parent's
   `total_control`, so it is never added again;
-- each snapshot is read once by its real path, so a `latest` link does not
+- each run is read once, by its id, so the `latest` flag does not
   count a run twice;
 - every root run of the ticket counts, triage and auxiliary pipelines
   included: the cost is what the whole ticket spent, not only its delivery;
@@ -615,11 +613,11 @@ lancenuit run PROJ-28 --worktree
 
 - `--fresh` ignores the last resumable run.
 - If `latest` names a run whose snapshot is missing, corrupt, or incompatible,
-  the invocation fails before executing a step and leaves that selector and run
-  directory unchanged. Inspect or restore the named snapshot, or pass
+  the invocation fails before executing a step and leaves that flag and the stored
+  run unchanged. Inspect or restore the named run (`import-runs`), or pass
   `--fresh` deliberately to start a separate run.
 - `--watch` opens a tmux pane when tmux is available; the pane stays open by
-  default and `--watch-auto-close` closes it after a terminal run.
+  default and `--watch-auto-close` closes it once the feed shows a `runner.finished` line.
 - `--steps` and `--skip` filter step IDs.
 - `--start-at X` forks a new run from `X`. The new run copies the steps before
   `X` as settled (status, session, profile and orchestration kept; no attempts,
@@ -698,9 +696,9 @@ lancenuit run PROJ-28 --worktree
   evaluated by its exit code.
 
 By default, work-item artifacts and run state are under
-`.lance-nuit/work-items/<ticket>/`. Within that directory, snapshots live in
-`runs/<pipeline>/<runId>/state.json` and step logs in the corresponding
-`steps/.../output.log`. A configuration `specPath` moves the work-item root.
+`.lance-nuit/work-items/<ticket>/`. Within that directory, the live feed and step logs live in
+`runs/<pipeline>/<runId>/` (`feed.jsonl`, `steps/.../output.log`); the snapshot is in
+the runs database (`~/.lance-nuit/runs.sqlite`, [persistence](persistence.md)). A configuration `specPath` moves the work-item root.
 
 ## Worktrees
 

@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { writeClosureAt } from "../../run/record/closure.ts";
 import { listItems, readItem, titleOfTicketMarkdown } from "./items.ts";
 import {
   cleanupTempDirs,
@@ -12,9 +11,10 @@ import {
   workItemDir,
   writeArtifact,
   writeDecision,
-  writeHistory,
   writeProjectsFile,
   writeRun,
+  writeRunBranch,
+  writeRunClosure,
   writeRunLock,
 } from "./test-harness.ts";
 
@@ -512,13 +512,20 @@ test("items: a nested work item is shown through its parent, never as an item", 
   expect((await listItems()).map((item) => item.key)).toEqual(["demo-app/DEMO-28"]);
 });
 
-test("items: the branch comes from the central history, matched on the run id", async () => {
+test("items: the branch is the one the current run recorded, not another run's", async () => {
   const project = listedProject();
-  writeRun(project, "DEMO-1", "feature", { runId: "r-1", status: "PASS", updatedAt: "2026-09-05T08:00:00.000Z" });
-  writeHistory(project, [
-    { runId: "r-other", branch: "feature/other" },
-    { runId: "r-1", branch: "feature/DEMO-1" },
-  ]);
+  const other = writeRun(project, "DEMO-1", "feature", {
+    runId: "r-other",
+    status: "FAIL",
+    updatedAt: "2026-09-05T07:00:00.000Z",
+  });
+  const current = writeRun(project, "DEMO-1", "feature", {
+    runId: "r-1",
+    status: "PASS",
+    updatedAt: "2026-09-05T08:00:00.000Z",
+  });
+  writeRunBranch(other, "feature/other");
+  writeRunBranch(current, "feature/DEMO-1");
 
   const [item] = await listItems();
 
@@ -536,9 +543,9 @@ test("items: a project whose path disappeared contributes nothing and stops noth
   expect((await listItems()).map((item) => item.key)).toEqual(["demo-app/DEMO-1"]);
 });
 
-test("items: a pipeline directory without a latest link yields no item", async () => {
+test("items: a run directory the runs database does not know yields no item", async () => {
   const project = listedProject();
-  mkdirSync(join(workItemDir(project, "DEMO-1"), "runs", "feature"), { recursive: true });
+  mkdirSync(join(workItemDir(project, "DEMO-1"), "runs", "feature", "r-1"), { recursive: true });
 
   expect(await listItems()).toEqual([]);
 });
@@ -767,8 +774,7 @@ test("items: a closed failure is done, keeps its status, and reopens when the ru
   const project = listedProject();
   const updatedAt = "2026-09-05T08:00:00.000Z";
   const runDir = writeRun(project, "DEMO-8", "feature", { runId: "r-fail", status: "FAIL", updatedAt });
-  writeClosureAt(runDir, {
-    schemaVersion: 1,
+  writeRunClosure(runDir, {
     closedAt: "2026-09-06T08:00:00.000Z",
     closedBy: "Olivier",
     runUpdatedAt: updatedAt,
@@ -791,7 +797,7 @@ test("items: a closure on a run nobody waits on is ignored", async () => {
   const updatedAt = "2026-09-05T08:00:00.000Z";
   const runDir = writeRun(project, "DEMO-9", "feature", { runId: "r-run", status: "RUNNING", updatedAt });
   writeRunLock(runDir, process.ppid);
-  writeClosureAt(runDir, { schemaVersion: 1, closedAt: updatedAt, closedBy: "Olivier", runUpdatedAt: updatedAt });
+  writeRunClosure(runDir, { closedAt: updatedAt, closedBy: "Olivier", runUpdatedAt: updatedAt });
 
   const [item] = await listItems();
   expect(item?.group).toBe("running");

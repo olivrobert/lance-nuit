@@ -16,8 +16,8 @@
 
 import { type Dirent, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { RunStopState } from "../../run/index.js";
-import { isFailure, runSnapshotFile } from "../../run/index.js";
+import type { PersistedAttempt, PersistedRun, RunStopState } from "../../run/index.js";
+import { isFailure } from "../../run/index.js";
 import { isPathWithin } from "../../shared/lib/path-safety.js";
 import { isReservedArtifactName, isValidSubjectToken, readDecisionIn, workItemLayout } from "../../work-items/index.js";
 import type { ReadModelOptions } from "./projects.js";
@@ -93,10 +93,10 @@ function limitFor(kind: FileContentKind): number {
  *
  * The runner always writes its runs inside the work item — a worktree run too,
  * since the worktree only links the main clone's work item — so this is a safety
- * net: a `latest` link repointed by hand out of the tree. The work-item layout
- * has no top-level `run/`, so the prefix names the second root without ever
- * shadowing a real file — and it is used only when the run directory is
- * genuinely outside.
+ * net: a run whose recorded log directory sits out of the tree (imported from
+ * another machine, or moved by hand). The work-item layout has no top-level
+ * `run/`, so the prefix names the second root without ever shadowing a real
+ * file — and it is used only when the run directory is genuinely outside.
  */
 const RUN_PREFIX = "run";
 
@@ -141,11 +141,9 @@ function isLockScratch(lockPath: string | undefined, dir: string, name: string):
 /**
  * Children of one directory.
  *
- * Symbolic links are skipped whole: the only one the runner writes is
- * `runs/<pipeline>/latest`, whose target is already listed under its run id, and
- * following links is exactly how a tree walk leaves the directory it is meant to
- * describe. Dot entries are skipped too: tool bookkeeping, not something a
- * human reviews.
+ * Symbolic links are skipped whole: following links is exactly how a tree walk
+ * leaves the directory it is meant to describe. Dot entries are skipped too:
+ * tool bookkeeping, not something a human reviews.
  */
 function walk(root: string, dir: string, depth: number, budget: Budget, prefix = ""): TreeNode[] {
   if (depth > MAX_DEPTH || budget.left <= 0) return [];
@@ -252,6 +250,23 @@ function gateArtifactPath(workItemDir: string, stop: RunStopState): string | und
   return undefined;
 }
 
+function attemptEnd(attempt: PersistedAttempt): string {
+  return attempt.finished_at ?? attempt.started_at;
+}
+
+/** Run-relative output log of the attempt that failed last, when it stays in the
+ *  run directory. On a tie the later step of the snapshot wins. */
+function lastFailedLog(state: PersistedRun): string | undefined {
+  let last: PersistedAttempt | undefined;
+  for (const step of state.steps) {
+    for (const attempt of step.attempts ?? []) {
+      if (attempt.status !== "failed" || !isSafeRelativePath(attempt.log_path)) continue;
+      if (!last || attemptEnd(attempt) >= attemptEnd(last)) last = attempt;
+    }
+  }
+  return last?.log_path;
+}
+
 /**
  * Tree of the work-item directory of `project/ticket`, in the main clone.
  *
@@ -260,12 +275,12 @@ function gateArtifactPath(workItemDir: string, stop: RunStopState): string | und
  * parent's tree exactly where they sit on disk; it gets no item of its own.
  *
  * One file is flagged `gate` — the artifact the pending approval is about — and
- * one is flagged `defaultOpen`: the gate file for a stop, the run's `state.json`
- * for a failure, which is where the reason of a technical failure is written.
+ * one is flagged `defaultOpen`: the gate file for a stop, the output of the last
+ * failed attempt for a failure, which is where a technical failure tells why.
  *
  * A run directory outside the work-item directory is attached under `run/`
- * rather than dropped: a failed run whose `state.json` no reader can reach is a
- * failure nobody can diagnose.
+ * rather than dropped: a failed run whose logs no reader can reach is a failure
+ * nobody can diagnose.
  */
 export function readTree(
   projectName: string,
@@ -295,12 +310,8 @@ export function readTree(
   const gate = gateCandidate ? findFile(children, gateCandidate) : undefined;
   if (gate) gate.gate = true;
 
-  const failed = isFailure(resolved.status);
-  const snapshotName = basename(runSnapshotFile(logDir));
-  const stateCandidate = detached
-    ? `${RUN_PREFIX}/${snapshotName}`
-    : `${treePath(realRoot(root) ?? root, logDir)}/${snapshotName}`;
-  const fallback = failed ? findFile(children, stateCandidate) : undefined;
+  const failedLog = isFailure(resolved.status) ? lastFailedLog(resolved.run.state) : undefined;
+  const fallback = failedLog ? findFile(children, runTreePath(root, logDir, failedLog)) : undefined;
 
   const defaultFile = gate ?? fallback;
   if (defaultFile) defaultFile.defaultOpen = true;

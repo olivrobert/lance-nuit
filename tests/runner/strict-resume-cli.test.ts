@@ -1,19 +1,11 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { cachedProjectRoot, listRunRows, readRunEventRows, readRunLock, withRunsDb } from "../../src/run/db/index.ts";
 import { processStartToken } from "../../src/shared/env/lock.ts";
+import { readRunJson, readRunRowOf, suiteRunsDbPath } from "../runs-db.ts";
 
 const runnerEntry = resolve(import.meta.dir, "../../src/runner.ts");
 setDefaultTimeout(30_000);
@@ -23,13 +15,13 @@ function git(cwd: string, ...args: string[]) {
 }
 
 function runRunner(cwd: string, ...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  // The kit lives inside the scratch repository: a caller's LANCENUIT_ORIGIN would
-  // record the run's origin there and dirty the tree the next run checks.
+  // The kit lives inside the scratch repository: a caller's LANCENUIT_ORIGIN must
+  // not leak into the runs this test reads.
   const { LANCENUIT_ORIGIN: _origin, ...env } = process.env;
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [runnerEntry, ...args], {
       cwd,
-      env: { ...env, PIPELINE_HOME: join(cwd, "shared-kit") },
+      env: { ...env, PIPELINE_HOME: join(cwd, "shared-kit"), LANCENUIT_DB: suiteRunsDbPath() },
     });
     let stdout = "";
     let stderr = "";
@@ -58,7 +50,7 @@ function scratchProject() {
   mkdirSync(join(cwd, ".lance-nuit", "pipelines"), { recursive: true });
   writeFileSync(
     join(cwd, ".gitignore"),
-    ".counter\n.lance-nuit/run/\n.lance-nuit/work-items/\n.lance-nuit/pipeline-history/\n",
+    ".counter\nshared-kit/\n.lance-nuit/run/\n.lance-nuit/work-items/\n.lance-nuit/pipeline-history/\n",
   );
   writeFileSync(join(cwd, ".counter"), "0\n");
   writeFileSync(
@@ -85,11 +77,33 @@ function scratchProject() {
   return cwd;
 }
 
+/** The run `latest` selects for the fixture's pipeline, damaged or not. */
+function latestRunId(cwd: string): string | undefined {
+  return withRunsDb({}, (db) =>
+    listRunRows(db, { projectRoot: cachedProjectRoot(cwd), ticket: "STRICT-1", pipeline: "strict-resume" }),
+  ).find((row) => row.isLatest)?.runId;
+}
+
+function runsDirs(cwd: string): string[] {
+  return readdirSync(join(cwd, ".lance-nuit", "work-items", "STRICT-1", "runs", "strict-resume")).sort();
+}
+
+/** Break the snapshot of `runId` while keeping its identity, so it stays the selected run. */
+function damage(runId: string): string {
+  withRunsDb({}, (db) =>
+    db.query("UPDATE runs SET state_json = json_set(state_json, '$.steps', 'lost') WHERE run_id = ?").run(runId),
+  );
+  return readRunRowOf(runId)!.stateJson;
+}
+
+const eventCount = (runId: string) => withRunsDb({}, (db) => readRunEventRows(db, runId)).length;
+const lockOf = (runId: string) => withRunsDb({}, (db) => readRunLock(db, runId));
+const counter = (cwd: string) => readFileSync(join(cwd, ".counter"), "utf8");
+
 /** The freshness lock belongs to the work item, so a `--fresh` run skips the step whose output is still stamped. */
-function expectFreshRunSkippedCountAndReachedStop(runsRoot: string, runId: string, output: string) {
+function expectFreshRunSkippedCountAndReachedStop(runId: string, output: string) {
   expect(output).toContain("Count once — skipped: up to date");
-  const state = JSON.parse(readFileSync(join(runsRoot, runId, "state.json"), "utf8"));
-  expect(state.steps).toMatchObject([
+  expect(readRunJson(runId).steps).toMatchObject([
     { id: "count", status: "skipped", attempts: [] },
     { id: "stop", status: "failed", attempts: [{ attempt: 1, status: "failed" }] },
   ]);
@@ -98,39 +112,33 @@ function expectFreshRunSkippedCountAndReachedStop(runsRoot: string, runId: strin
 test.concurrent("damaged latest fails before replay, while --fresh preserves the old run", async () => {
   const cwd = scratchProject();
   try {
-    const runsRoot = join(cwd, ".lance-nuit", "work-items", "STRICT-1", "runs", "strict-resume");
-    const latest = join(runsRoot, "latest");
-
     const first = await runRunner(cwd, "STRICT-1");
     expect(first.status).toBe(1);
-    expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-    expect(lstatSync(latest).isSymbolicLink()).toBe(true);
-    const oldRunId = readlinkSync(latest);
-    const oldRun = join(runsRoot, oldRunId);
-    const state = join(oldRun, "state.json");
-    const oldEvents = readFileSync(join(oldRun, "events.jsonl"), "utf8");
-    const runsBeforeFailure = readdirSync(runsRoot).filter((name) => name !== "latest");
-    writeFileSync(state, "{\n");
+    expect(counter(cwd)).toBe("1\n");
+    const oldRunId = latestRunId(cwd)!;
+    const oldEvents = eventCount(oldRunId);
+    const dirsBeforeFailure = runsDirs(cwd);
+    const damaged = damage(oldRunId);
 
     const resumed = await runRunner(cwd, "STRICT-1");
     const resumedOutput = `${resumed.stdout}${resumed.stderr}`;
     expect(resumed.status).toBe(1);
-    expect(resumedOutput).toContain(state);
+    expect(resumedOutput).toContain(`run ${oldRunId} (runs database)`);
     expect(resumedOutput).toContain("--fresh");
-    expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-    expect(readlinkSync(latest)).toBe(oldRunId);
-    expect(readFileSync(state, "utf8")).toBe("{\n");
-    expect(readdirSync(runsRoot).filter((name) => name !== "latest")).toEqual(runsBeforeFailure);
-    expect(readFileSync(join(oldRun, "events.jsonl"), "utf8")).toBe(oldEvents);
+    expect(counter(cwd)).toBe("1\n");
+    expect(latestRunId(cwd)).toBe(oldRunId);
+    expect(readRunRowOf(oldRunId)?.stateJson).toBe(damaged);
+    expect(runsDirs(cwd)).toEqual(dirsBeforeFailure);
+    expect(eventCount(oldRunId)).toBe(oldEvents);
 
     const fresh = await runRunner(cwd, "STRICT-1", "--fresh");
     expect(fresh.status).toBe(1);
-    const freshRunId = readlinkSync(latest);
+    const freshRunId = latestRunId(cwd)!;
     expect(freshRunId).not.toBe(oldRunId);
-    expectFreshRunSkippedCountAndReachedStop(runsRoot, freshRunId, `${fresh.stdout}${fresh.stderr}`);
-    expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-    expect(readFileSync(state, "utf8")).toBe("{\n");
-    expect(readFileSync(join(oldRun, "events.jsonl"), "utf8")).toBe(oldEvents);
+    expectFreshRunSkippedCountAndReachedStop(freshRunId, `${fresh.stdout}${fresh.stderr}`);
+    expect(counter(cwd)).toBe("1\n");
+    expect(readRunRowOf(oldRunId)?.stateJson).toBe(damaged);
+    expect(eventCount(oldRunId)).toBe(oldEvents);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -139,32 +147,25 @@ test.concurrent("damaged latest fails before replay, while --fresh preserves the
 test.concurrent("explicit --run rejects damaged state without changing another latest run", async () => {
   const cwd = scratchProject();
   try {
-    const runsRoot = join(cwd, ".lance-nuit", "work-items", "STRICT-1", "runs", "strict-resume");
-    const latest = join(runsRoot, "latest");
-
     expect((await runRunner(cwd, "STRICT-1")).status).toBe(1);
-    const oldRunId = readlinkSync(latest);
-    const oldRun = join(runsRoot, oldRunId);
-    const oldState = join(oldRun, "state.json");
-    const oldLock = join(oldRun, "runner.lock");
-    const oldLockBefore = existsSync(oldLock) ? readFileSync(oldLock, "utf8") : undefined;
-    const damaged = "{\n";
+    const oldRunId = latestRunId(cwd)!;
+    const oldLockBefore = lockOf(oldRunId);
 
     const fresh = await runRunner(cwd, "STRICT-1", "--fresh");
     expect(fresh.status).toBe(1);
-    const currentRunId = readlinkSync(latest);
+    const currentRunId = latestRunId(cwd)!;
     expect(currentRunId).not.toBe(oldRunId);
-    expectFreshRunSkippedCountAndReachedStop(runsRoot, currentRunId, `${fresh.stdout}${fresh.stderr}`);
-    expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-    writeFileSync(oldState, damaged);
+    expectFreshRunSkippedCountAndReachedStop(currentRunId, `${fresh.stdout}${fresh.stderr}`);
+    expect(counter(cwd)).toBe("1\n");
+    const damaged = damage(oldRunId);
 
     const explicit = await runRunner(cwd, "STRICT-1", "--run", oldRunId);
     expect(explicit.status).toBe(1);
-    expect(`${explicit.stdout}${explicit.stderr}`).toContain(oldState);
-    expect(readlinkSync(latest)).toBe(currentRunId);
-    expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-    expect(readFileSync(oldState, "utf8")).toBe(damaged);
-    expect(existsSync(oldLock) ? readFileSync(oldLock, "utf8") : undefined).toBe(oldLockBefore);
+    expect(`${explicit.stdout}${explicit.stderr}`).toContain(`run ${oldRunId} (runs database)`);
+    expect(latestRunId(cwd)).toBe(currentRunId);
+    expect(counter(cwd)).toBe("1\n");
+    expect(readRunRowOf(oldRunId)?.stateJson).toBe(damaged);
+    expect(lockOf(oldRunId)).toEqual(oldLockBefore);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -182,39 +183,38 @@ async function withSleeper(run: (pid: number) => Promise<void>): Promise<void> {
   }
 }
 
-async function runsAfterFirstFailure(cwd: string) {
-  const runsRoot = join(cwd, ".lance-nuit", "work-items", "STRICT-1", "runs", "strict-resume");
+async function runAfterFirstFailure(cwd: string) {
   expect((await runRunner(cwd, "STRICT-1")).status).toBe(1);
-  expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-  const runId = readlinkSync(join(runsRoot, "latest"));
-  const runDir = join(runsRoot, runId);
-  return {
-    runsRoot,
-    runId,
-    lock: join(runDir, "runner.lock"),
-    events: join(runDir, "events.jsonl"),
-    runs: readdirSync(runsRoot).filter((name) => name !== "latest"),
-  };
+  expect(counter(cwd)).toBe("1\n");
+  return { runId: latestRunId(cwd)!, dirs: runsDirs(cwd) };
 }
 
-test.concurrent("a recycled pid in runner.lock does not make the implicit resume start over", async () => {
+function setLockPid(runId: string, pid: number, pidStart?: string | null): void {
+  withRunsDb({}, (db) =>
+    db
+      .query("UPDATE run_locks SET pid = ?, pid_start = COALESCE(?, pid_start) WHERE run_id = ?")
+      .run(pid, pidStart ?? null, runId),
+  );
+}
+
+test.concurrent("a recycled pid in the run lock does not make the implicit resume start over", async () => {
   const cwd = scratchProject();
   try {
-    const first = await runsAfterFirstFailure(cwd);
+    const first = await runAfterFirstFailure(cwd);
     await withSleeper(async (pid) => {
       // The dead runner's pid was recycled: only the pid changes, the recorded start
       // token is still the dead runner's.
-      writeFileSync(first.lock, JSON.stringify({ ...JSON.parse(readFileSync(first.lock, "utf8")), pid }));
-      const eventsBefore = readFileSync(first.events, "utf8");
+      setLockPid(first.runId, pid);
+      const eventsBefore = eventCount(first.runId);
 
       const resumed = await runRunner(cwd, "STRICT-1");
       expect(`${resumed.stdout}${resumed.stderr}`).not.toContain("held by another runner process");
-      expect(JSON.parse(readFileSync(first.lock, "utf8")).pid).not.toBe(pid);
-      expect(readFileSync(first.events, "utf8").length).toBeGreaterThan(eventsBefore.length);
+      expect(lockOf(first.runId)?.pid).not.toBe(pid);
+      expect(eventCount(first.runId)).toBeGreaterThan(eventsBefore);
       expect(resumed.status).toBe(1);
-      expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-      expect(readdirSync(first.runsRoot).filter((name) => name !== "latest")).toEqual(first.runs);
-      expect(readlinkSync(join(first.runsRoot, "latest"))).toBe(first.runId);
+      expect(counter(cwd)).toBe("1\n");
+      expect(runsDirs(cwd)).toEqual(first.dirs);
+      expect(latestRunId(cwd)).toBe(first.runId);
     });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
@@ -224,11 +224,11 @@ test.concurrent("a recycled pid in runner.lock does not make the implicit resume
 test.concurrent("a run held by a live runner stops the implicit resume with the options", async () => {
   const cwd = scratchProject();
   try {
-    const first = await runsAfterFirstFailure(cwd);
+    const first = await runAfterFirstFailure(cwd);
     await withSleeper(async (pid) => {
-      writeFileSync(first.lock, JSON.stringify({ pid, pidStart: processStartToken(pid) }));
-      const lockBefore = readFileSync(first.lock, "utf8");
-      const eventsBefore = readFileSync(first.events, "utf8");
+      setLockPid(first.runId, pid, processStartToken(pid));
+      const lockBefore = lockOf(first.runId);
+      const eventsBefore = eventCount(first.runId);
 
       const refused = await runRunner(cwd, "STRICT-1");
       const output = `${refused.stdout}${refused.stderr}`;
@@ -237,10 +237,10 @@ test.concurrent("a run held by a live runner stops the implicit resume with the 
       expect(output).toContain(`pid ${pid}`);
       expect(output).toContain("--run");
       expect(output).toContain("--fresh");
-      expect(readFileSync(join(cwd, ".counter"), "utf8")).toBe("1\n");
-      expect(readdirSync(first.runsRoot).filter((name) => name !== "latest")).toEqual(first.runs);
-      expect(readFileSync(first.lock, "utf8")).toBe(lockBefore);
-      expect(readFileSync(first.events, "utf8")).toBe(eventsBefore);
+      expect(counter(cwd)).toBe("1\n");
+      expect(runsDirs(cwd)).toEqual(first.dirs);
+      expect(lockOf(first.runId)).toEqual(lockBefore);
+      expect(eventCount(first.runId)).toBe(eventsBefore);
     });
   } finally {
     rmSync(cwd, { recursive: true, force: true });

@@ -322,9 +322,9 @@ lancenuit reopen PROJ-28 --pipeline release   # undo
 The dashboard offers the same action as **Mark as closed**, under **More
 actions**, and **Reopen** on a closed item.
 
-A closure is not a verdict. `state.json` keeps its `FAIL`, `STOPPED`, or
+A closure is not a verdict. The snapshot keeps its `FAIL`, `STOPPED`, or
 `ABORTED` status, so resume, stats, and history are unchanged. The command writes
-`closure.json` beside the snapshot, with the actor (`LANCENUIT_ACTOR`, as for an
+the closure on the run's database row (`closed_*` columns), with the actor (`LANCENUIT_ACTOR`, as for an
 approval) and the snapshot's `updatedAt`. The dashboard moves the item out of
 **Needs you** into the section of the night its snapshot was last written in, with a
 `CLOSED` tag.

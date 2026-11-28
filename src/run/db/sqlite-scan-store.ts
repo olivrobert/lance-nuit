@@ -54,7 +54,7 @@ const scanAbortSchema = z.object({
   reason: z.string(),
 });
 
-const scanRecordSchema: z.ZodType<ScanRecord> = z.object({
+export const scanRecordSchema: z.ZodType<ScanRecord> = z.object({
   version: z.literal(1),
   pipeline: z.string(),
   provider: z.string(),
@@ -174,8 +174,7 @@ function writeScanRecordToDb(
 
   const orderedTickets = orderedTicketKeys(record);
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
+  db.transaction(() => {
     upsertScan.run(
       scanId,
       projectRoot,
@@ -199,16 +198,12 @@ function writeScanRecordToDb(
       const cols = ticketColumns(ticketState);
       insertTicket.run(scanId, position, ticket, cols.state, cols.outcome, cols.runId, cols.startedAt, cols.finishedAt);
     }
+  }).immediate();
+}
 
-    db.exec("COMMIT");
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Rollback may fail if SQLite already rolled back the transaction; preserve the original error.
-    }
-    throw error;
-  }
+/** Upsert a scan under its own identity and project, as an import carries it. */
+export function writeStoredScan(db: Database, scan: StoredScan): void {
+  writeScanRecordToDb(db, scan.scanId, scan.projectRoot, scan.projectName, scan.record);
 }
 
 export class SqliteScanStore implements ScanStore {

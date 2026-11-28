@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUNNER_STATE_ENV } from "../../shared/env/runner-env.js";
 import { setRunnerLiveFeed } from "../../shared/runtime/live-feed.js";
-import { startLiveFeed } from "../composition/feed.js";
+import { markLiveFeedFinished, startLiveFeed } from "../composition/feed.js";
 import { FileLiveFeed } from "./live-feed.js";
 import { buildWatcherCommand } from "./watcher.ts";
 
@@ -55,22 +55,49 @@ test("advertises the run feed path to child processes", () => {
 });
 
 test("watcher remains persistent by default and closes only with the option", () => {
-  const regular = buildWatcherCommand("/tmp/live feed", "/tmp/state.json", "formatter", false);
+  const regular = buildWatcherCommand("/tmp/live feed", "formatter", false);
   expect(regular).toContain("tail -n +1 -F '/tmp/live feed' | formatter");
   expect(regular).toContain('read -p "Press Enter to close..."');
   expect(regular).not.toContain("setsid");
 
-  const automatic = buildWatcherCommand("/tmp/live feed", "/tmp/state.json", "formatter", true);
+  const automatic = buildWatcherCommand("/tmp/live feed", "formatter", true);
   expect(automatic).toContain("setsid bash -c");
-  expect(automatic).toContain("(PASS|FAIL|STOPPED|ABORTED|SUPERSEDED)");
-  expect(automatic).toContain('kill -TERM -- "-$watcher_pid"');
+  expect(automatic).toContain("formatter --auto-close");
+  expect(automatic).toContain("kill -TERM 0");
+  expect(automatic).not.toContain("state.json");
   expect(automatic).not.toContain("read -p");
+});
+
+test("markLiveFeedFinished appends the terminal marker", () => {
+  const feed = startLiveFeed(join(runDir, "run"), false);
+  markLiveFeedFinished("PASS");
+  const lines = readFileSync(feed.path(), "utf-8").trim().split("\n");
+  expect(lines).toHaveLength(1);
+  expect(JSON.parse(lines[0] ?? "")).toMatchObject({ type: "runner.finished", status: "PASS" });
+});
+
+test("auto-close watcher pipeline ends when the marker arrives", async () => {
+  const feed = new FileLiveFeed(live());
+  feed.ensure();
+  const formatter = join(import.meta.dir, "stream-formatter.ts");
+  const command = buildWatcherCommand(live(), `'${process.execPath}' '${formatter}'`, true);
+  const child = spawn("bash", ["-c", command], { stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  child.stdout.on("data", (chunk) => {
+    out += chunk;
+  });
+  const closed = new Promise<void>((resolve) => child.on("close", () => resolve()));
+  await Bun.sleep(300);
+  feed.append({ type: "runner.finished", status: "PASS", ts: "2026-01-01T00:00:00.000Z" });
+  await Promise.race([closed, Bun.sleep(5000).then(() => child.kill("SIGKILL"))]);
+  expect(child.exitCode ?? child.signalCode).not.toBeNull();
+  expect(out).toContain("run finished: PASS");
 });
 
 test("watcher quoting remains valid with an apostrophe in a path", () => {
   for (const command of [
-    buildWatcherCommand("/tmp/live feed team's", "/tmp/state team's.json", "formatter", false),
-    buildWatcherCommand("/tmp/live feed team's", "/tmp/state team's.json", "formatter", true),
+    buildWatcherCommand("/tmp/live feed team's", "formatter", false),
+    buildWatcherCommand("/tmp/live feed team's", "formatter", true),
   ]) {
     const syntax = spawnSync("bash", ["-n", "-c", command], { encoding: "utf-8" });
     expect(syntax.status).toBe(0);

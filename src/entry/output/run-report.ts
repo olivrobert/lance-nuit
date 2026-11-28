@@ -14,7 +14,6 @@ import {
   type RunSpend,
   replayedAfterInterruption,
   runEnding,
-  runEventsFilePath,
   runSpend,
   runUsage,
 } from "../../run/index.js";
@@ -57,7 +56,7 @@ export interface RunReportStep {
 }
 
 export interface RunReportResource {
-  label: "run" | "events" | "stats" | "log";
+  label: "run" | "stats" | "log";
   path: string;
 }
 
@@ -305,10 +304,7 @@ export function buildRunReport(
     run.steps.find((step) => step.status === "failed" && !outcome.setAside?.includes(step.id)) ??
     (run.outcome?.phase ? run.steps.find((step) => step.id === run.outcome!.phase) : undefined);
   const kind = reportKind(run, outcome);
-  const resources: RunReportResource[] = [
-    { label: "run", path: run.run_dir },
-    { label: "events", path: runEventsFilePath(run.run_dir) },
-  ];
+  const resources: RunReportResource[] = [{ label: "run", path: run.run_dir }];
   if (options.statsPath) resources.push({ label: "stats", path: options.statsPath });
   if (run.outcome?.logPath)
     resources.push({

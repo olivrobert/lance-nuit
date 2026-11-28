@@ -100,6 +100,22 @@ export interface RunnerArgs {
   /** With --stats, also count nested child runs. Off by default: a child's usage
    *  is already folded into its parent, so including it double-counts the spend. */
   includeChildren: boolean;
+  /** Write the runs bundle of the runs database, then exit. */
+  exportRuns: boolean;
+  /** With --export-runs, the projects exported (default: every project). */
+  projects?: string[];
+  /** With --export-runs, the bundle file (default: stdout). */
+  out?: string;
+  /** Merge the runs bundle named by the positional argument, then exit. */
+  importRuns: boolean;
+  /** With --import-runs, `<from>=<to>` moves of a project root. */
+  remapProjects?: string[];
+  /** Import the runs recorded in files before the runs database, then exit. */
+  migrateRuns: boolean;
+  /** With --migrate-runs, the directories searched for projects (default: cwd). */
+  roots?: string[];
+  /** With --migrate-runs, report what would be imported without writing. */
+  dryRun: boolean;
   /** Serve the local dashboard until interrupted, then exit. */
   ui: boolean;
   /** With --ui, the TCP port to bind on 127.0.0.1. `0` asks the kernel for a
@@ -125,8 +141,9 @@ export interface FlagSpec {
   key: FlagKey;
   /** boolean: no value. string: one value. number: a positive integer.
    *  amount: a positive decimal (USD). port: a TCP port, `0` included, because
-   *  `0` means "any free port". list: a value split on `,`. */
-  kind: "boolean" | "string" | "number" | "amount" | "port" | "list";
+   *  `0` means "any free port". list: a value split on `,`. repeated: one value
+   *  per occurrence, collected in order (a path may hold a `,`). */
+  kind: "boolean" | "string" | "number" | "amount" | "port" | "list" | "repeated";
   /** Forwarded to self-spawned children (long form + value). See the note below. */
   passthrough?: boolean;
   desc: string;
@@ -355,7 +372,7 @@ export const FLAGS: FlagSpec[] = [
     long: "--stats",
     key: "stats",
     kind: "boolean",
-    desc: "Summarize pipeline-history across runs (--pipeline / --since / --failures / --limit).",
+    desc: "Summarize the project's runs (--pipeline / --since / --failures / --limit).",
   },
   {
     long: "--ui",
@@ -375,13 +392,64 @@ export const FLAGS: FlagSpec[] = [
     kind: "list",
     desc: "With --ui, browser origins allowed to read /api/v1, comma-separated (e.g. http://localhost:3000).",
   },
-  { long: "--since", key: "since", kind: "string", desc: "Minimum recency for --stats (e.g. 30d, 12h)." },
+  {
+    long: "--since",
+    key: "since",
+    kind: "string",
+    desc: "Minimum recency for --stats (e.g. 30d, 12h); oldest update kept by --export-runs (an ISO date).",
+  },
   { long: "--failures", key: "failures", kind: "boolean", desc: "With --stats, keep only runs that did not pass." },
   {
     long: "--include-children",
     key: "includeChildren",
     kind: "boolean",
     desc: "With --stats, also count nested runs (their usage is already counted in the parent).",
+  },
+  {
+    long: "--export-runs",
+    key: "exportRuns",
+    kind: "boolean",
+    hidden: true,
+    desc: "Write the runs bundle (`lancenuit export-runs`).",
+  },
+  {
+    long: "--project",
+    key: "projects",
+    kind: "repeated",
+    desc: "With export-runs, a project to export; repeat it for several (default: every project).",
+  },
+  { long: "--out", key: "out", kind: "string", desc: "With export-runs, the bundle file to write (default: stdout)." },
+  {
+    long: "--import-runs",
+    key: "importRuns",
+    kind: "boolean",
+    hidden: true,
+    desc: "Merge a runs bundle (`lancenuit import-runs <file>`).",
+  },
+  {
+    long: "--remap-project",
+    key: "remapProjects",
+    kind: "repeated",
+    desc: "With import-runs, <from>=<to>: store the runs of project <from> under <to>; repeatable.",
+  },
+  {
+    long: "--migrate-runs",
+    key: "migrateRuns",
+    kind: "boolean",
+    hidden: true,
+    desc: "Import the former run files (`lancenuit migrate-runs`).",
+  },
+  {
+    long: "--root",
+    key: "roots",
+    kind: "repeated",
+    desc: "With migrate-runs, a directory searched for projects; repeatable (default: the current directory).",
+  },
+  {
+    long: "--dry-run",
+    key: "dryRun",
+    kind: "boolean",
+    desc: "With migrate-runs, report what would be imported without writing anything.",
   },
   { long: "--logs-only", key: "logsOnly", kind: "boolean", desc: "With --clean, remove only step log files." },
   { long: "--older-than", key: "olderThan", kind: "string", desc: "Minimum age for --clean (e.g. 30d, 12h)." },

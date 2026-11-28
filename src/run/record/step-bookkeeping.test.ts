@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Run, RunStep } from "./run.js";
+import { readRunJson, readRunState } from "../../../tests/runs-db.ts";
 import { freezeOrchestrationItems, openOrchestration } from "./child-transitions.js";
+import type { Run, RunStep } from "./run.js";
 import { readRunEvents } from "./run-journal.js";
-import { readRunSnapshot } from "./run-snapshot.js";
+import { saveRun } from "./run-repository.js";
 import { makeRunStep } from "./run-step.js";
 import {
   bindSession,
@@ -21,6 +22,13 @@ function makeRun(step: RunStep): Run {
   return { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: dir, steps: [step] };
 }
 
+/** A run whose row exists, so a journal-only write has a run to belong to. */
+function registeredRun(step: RunStep): Run {
+  const run = makeRun(step);
+  saveRun(run);
+  return run;
+}
+
 const ROOT_LINEAGE = [{ pipelinePath: "/pipelines/p.ts", ticket: "T-1" }];
 
 function runningStep(): RunStep {
@@ -28,7 +36,7 @@ function runningStep(): RunStep {
 }
 
 function savedStep(run: Run) {
-  return readRunSnapshot(join(run.run_dir, "state.json"))?.steps[0];
+  return readRunState(run.run_dir)?.steps[0];
 }
 
 test("retry quota: each attempt is counted and persisted before it runs, each quota on its own", () => {
@@ -71,31 +79,33 @@ test("session: the session a step continues is persisted at once", () => {
 
 test("unavailable source: journaled for the step, the snapshot untouched", () => {
   const step = runningStep();
-  const run = makeRun(step);
+  const run = registeredRun(step);
+  const before = readRunJson(run.run_dir);
 
   recordUnavailableSource(run, step, { source: "ticket", reason: "tracker unreachable" });
 
   expect(readRunEvents(run.run_dir)).toMatchObject([
     { type: "step.source.unavailable", stepId: "a", source: "ticket", reason: "tracker unreachable" },
   ]);
-  expect(existsSync(join(run.run_dir, "state.json"))).toBe(false);
+  expect(readRunJson(run.run_dir)).toEqual(before);
 });
 
 test("admission's skips: journaled only, the snapshot does not carry them", () => {
   const step = runningStep();
-  const run = makeRun(step);
+  const run = registeredRun(step);
+  const before = readRunJson(run.run_dir);
 
   recordSkip(run, step, { reason: "outputs up to date with declared inputs", freshness: "abc" });
   recordSkip(run, step, { reason: "operator selection" });
 
-  const events = readRunEvents(run.run_dir).map(({ ts: _ts, ...event }) => event);
+  const events = readRunEvents(run.run_dir).map(({ ts: _ts, runId: _runId, ...event }) => event);
   expect(events).toEqual([
     { type: "step.skipped", stepId: "a", reason: "outputs up to date with declared inputs", freshness: "abc" },
     { type: "step.skipped", stepId: "a", reason: "operator selection" },
   ]);
   // A skip settles the step through `updateStep`, which saves; the record itself does not.
   expect(step.status).toBe("running");
-  expect(existsSync(join(run.run_dir, "state.json"))).toBe(false);
+  expect(readRunJson(run.run_dir)).toEqual(before);
 });
 
 test("decision: journaled as an approval or a rejection, then the run is persisted", () => {
@@ -109,7 +119,7 @@ test("decision: journaled as an approval or a rejection, then the run is persist
   expect(events[0]).toMatchObject({ type: "decision.recorded", subject: "plan", decision: "approved" });
   expect(events[0]).not.toHaveProperty("reason");
   expect(events[1]).toMatchObject({ decision: "rejected", reason: "too broad", round: 2 });
-  expect(existsSync(join(run.run_dir, "state.json"))).toBe(true);
+  expect(readRunState(run.run_dir)).not.toBeNull();
 });
 
 test("orchestration node: opened once, persisted, and refused when its kind changed", () => {
@@ -145,11 +155,11 @@ test("orchestration node: the snapshot that opens it carries the run's lineage, 
   const run = makeRun(step);
 
   openOrchestration(run, step, "runPipeline", ROOT_LINEAGE);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.pipelineLineage).toEqual(ROOT_LINEAGE);
+  expect(readRunState(run.run_dir)?.pipelineLineage).toEqual(ROOT_LINEAGE);
 
   const booted = [...ROOT_LINEAGE, { pipelinePath: "/pipelines/child.ts", ticket: "T-1-01" }];
   const child = makeRun(runningStep());
   child.pipelineLineage = booted;
   openOrchestration(child, child.steps[0]!, "runPipeline", ROOT_LINEAGE);
-  expect(readRunSnapshot(join(child.run_dir, "state.json"))?.pipelineLineage).toEqual(booted);
+  expect(readRunState(child.run_dir)?.pipelineLineage).toEqual(booted);
 });

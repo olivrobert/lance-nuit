@@ -2,9 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { forgetRun, seedRun } from "../../../tests/runs-db.ts";
 import { textArtifact } from "../../definition/dsl/artifact.js";
+import { buildPipelineContext } from "../../definition/pipeline/context.js";
+import { appendRunEventRows, withRunsDb } from "../../run/db/index.js";
 import type { PersistedAttempt, PersistedRun } from "../../run/persisted.js";
-import { closureOf, writeClosureAt } from "../../run/record/closure.js";
+import { closureOf } from "../../run/record/closure.js";
 import {
   createLogRef,
   type LogRef,
@@ -12,10 +15,9 @@ import {
   type RunStateSnapshot,
   type RunStateStore,
 } from "../../run/storage-ports.js";
-import { buildPipelineContext } from "../../definition/pipeline/context.js";
-import { diagnoseRunJournals, inspectTicket, logsForTicket } from "./diagnostics-readers.js";
 import { recordApproval, recordRejection } from "../../work-items/store/decisions.js";
 import { workItemLayout } from "../../work-items/store/layout.js";
+import { diagnoseRunJournals, inspectTicket, logsForTicket } from "./diagnostics-readers.js";
 
 function snapshot(runId: string, pipeline: string, updatedAt: string): PersistedRun {
   return {
@@ -34,6 +36,20 @@ function snapshot(runId: string, pipeline: string, updatedAt: string): Persisted
       },
     ],
   };
+}
+
+/** The stored journal of run `feature-latest`, one entry per non-empty line, kept as written. */
+function storeJournal(runDir: string, text: string): void {
+  forgetRun("feature-latest");
+  seedRun(snapshot("feature-latest", "feature", "2026-07-03T00:00:00.000Z"), { cwd: runDir, logDir: runDir });
+  const lines = text.split("\n").filter((line) => line.trim());
+  withRunsDb({}, (db) =>
+    appendRunEventRows(
+      db,
+      "feature-latest",
+      lines.map((payloadJson) => ({ ts: "", type: "", payloadJson })),
+    ),
+  );
 }
 
 class FakeStateStore implements RunStateStore {
@@ -168,8 +184,8 @@ test("logsForTicket rejects symlinks outside the run directory: validates the co
 
 test("diagnoseRunJournals reports what the journal contract kept, refused and ignored", async () => {
   const runDir = mkdtempSync(join(tmpdir(), "diagnose-journal-"));
-  writeFileSync(
-    join(runDir, "events.jsonl"),
+  storeJournal(
+    runDir,
     [
       JSON.stringify({ ts: "2026-07-01T00:00:00.000Z", type: "run.started", pipeline: "feature", ticket: "PROJ-1" }),
       // The live feed writes into the same file: outside the contract, kept.
@@ -207,8 +223,8 @@ test("diagnoseRunJournals reports what the journal contract kept, refused and ig
 
 test("inspectTicket reports a healthy journal as ok, with the live feed as ignored lines", async () => {
   const runDir = mkdtempSync(join(tmpdir(), "diagnose-journal-healthy-"));
-  writeFileSync(
-    join(runDir, "events.jsonl"),
+  storeJournal(
+    runDir,
     [
       JSON.stringify({ ts: "2026-07-01T00:00:00.000Z", type: "run.started", pipeline: "feature", ticket: "PROJ-1" }),
       JSON.stringify({ ts: "2026-07-01T00:00:00.500Z", type: "run.started", pipeline: "feature", ticket: "PROJ-1" }),
@@ -228,8 +244,8 @@ test("inspectTicket reports a healthy journal as ok, with the live feed as ignor
 
 test("inspectTicket omits the ignored lines when the journal holds no live feed", async () => {
   const runDir = mkdtempSync(join(tmpdir(), "diagnose-journal-no-feed-"));
-  writeFileSync(
-    join(runDir, "events.jsonl"),
+  storeJournal(
+    runDir,
     JSON.stringify({ ts: "2026-07-01T00:00:00.000Z", type: "run.started", pipeline: "feature", ticket: "PROJ-1" }) +
       "\n",
   );
@@ -241,6 +257,7 @@ test("inspectTicket omits the ignored lines when the journal holds no live feed"
 });
 
 test("inspectTicket says so when a run has no readable journal", async () => {
+  forgetRun("feature-latest");
   const stateStore = new FakeStateStore([{ state: snapshot("feature-latest", "feature", "2026-07-03T00:00:00.000Z") }]);
 
   expect(await inspectTicket(context, "PROJ-1", undefined, { stateStore })).toContain("journal: —");
@@ -248,7 +265,7 @@ test("inspectTicket says so when a run has no readable journal", async () => {
 
 test("inspectTicket reads an unreadable journal as an empty one", async () => {
   const runDir = mkdtempSync(join(tmpdir(), "diagnose-journal-unreadable-"));
-  mkdirSync(join(runDir, "events.jsonl"));
+  forgetRun("feature-latest");
   const stateStore = new FakeStateStore([
     { state: snapshot("feature-latest", "feature", "2026-07-03T00:00:00.000Z"), runDir },
   ]);
@@ -392,10 +409,10 @@ test("B7: inspect shows a dead RUNNING run as interrupted, and a current closure
   const dead: PersistedRun = { ...snapshot("feature-dead", "feature", "2026-07-03T00:00:00.000Z"), status: "RUNNING" };
   const closed: PersistedRun = { ...snapshot("quality-closed", "quality", "2026-07-03T00:00:00.000Z"), status: "FAIL" };
   const closedDir = mkdtempSync(join(tmpdir(), "inspect-closed-"));
-  writeClosureAt(closedDir, closureOf(closed, "olivier", new Date("2026-07-04T00:00:00.000Z")));
+  const closure = closureOf(closed, "olivier", new Date("2026-07-04T00:00:00.000Z"));
   const stateStore = new FakeStateStore([
     { state: dead, runDir },
-    { state: closed, runDir: closedDir },
+    { state: closed, runDir: closedDir, closure },
   ]);
 
   const output = await inspectTicket(context, "PROJ-1", {}, { stateStore });

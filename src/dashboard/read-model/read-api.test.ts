@@ -9,9 +9,9 @@ import {
   makeTempDir,
   writeArtifact,
   writeDecision,
-  writeHistory,
   writeProjectsFile,
   writeRun,
+  writeRunBranch,
   writeRunLock,
 } from "./test-harness.ts";
 
@@ -173,7 +173,7 @@ test("read api: a stop carries its approval only on the current run, judged as t
 
 test("read api: a failure keeps the runner's words, the ticket title and branch ride along", async () => {
   const [project] = listedProjects("demo-app");
-  writeRun(project!, "DEMO-1", "feature", {
+  const runDir = writeRun(project!, "DEMO-1", "feature", {
     runId: "r-fail",
     status: "FAIL",
     createdAt: "2026-09-05T07:00:00Z",
@@ -182,7 +182,7 @@ test("read api: a failure keeps the runner's words, the ticket title and branch 
     outcome: { phase: "tests", reason: "3 tests failed", logPath: null, resumable: true, failKind: "verdict" },
   });
   writeArtifact(project!, "DEMO-1", "ticket.md", "# DEMO-1 — Export a CSV\n\nBody.\n");
-  writeHistory(project!, [{ runId: "r-fail", branch: "feature/demo-1" }]);
+  writeRunBranch(runDir, "feature/demo-1");
 
   const [run] = await list();
 

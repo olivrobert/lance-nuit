@@ -13,7 +13,6 @@ import { settleAttemptStats } from "../../run/record/attempt-closure.ts";
 import type { RunBudget } from "../../run/record/budget.ts";
 import { chargeAttemptToLedger } from "../../run/record/cost-accounting.ts";
 import { readRunEvents } from "../../run/record/run-journal.ts";
-import { readRunSnapshot } from "../../run/record/run-snapshot.ts";
 import { attemptLogPath } from "../../run/record/run-timeline.ts";
 import { allocateAttempt } from "../../run/record/attempt-lifecycle.ts";
 import { abortRun, reportLiveCost } from "../../run/record/run-transitions.ts";
@@ -23,6 +22,7 @@ import { applyStepSession, runAttempt, runFixAttempt } from "./step-attempt.ts";
 const CLAUDE_SESSION = (id: string): AgentSession => ({ provider: "claude", id, resumable: true });
 import { createDefaultAgentBackendRegistry } from "../../agents/default-registry.ts";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { readRunRowOf, readRunState } from "../../../tests/runs-db.ts";
 
 /** Explicit registry: a fix spawn no longer resolves one from a singleton. */
 const REGISTRY = createDefaultAgentBackendRegistry();
@@ -96,7 +96,7 @@ test("applyStepSession: validates the contract", () => {
   applyStepSession(run, step, { ok: false, session: CLAUDE_SESSION("sess-x") });
   expect(step.session).toEqual(CLAUDE_SESSION("sess-x"));
   // Persisted at once: a later gate resumes the session the snapshot names.
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.steps[0]?.session).toEqual(CLAUDE_SESSION("sess-x"));
+  expect(readRunState(run.run_dir)?.steps[0]?.session).toEqual(CLAUDE_SESSION("sess-x"));
 });
 
 test("settleAttemptStats + the ledger charge: validates the ledger contract", () => {
@@ -301,7 +301,8 @@ test("a backend resolving after abort does not rotate the step session nor rewri
   reportLiveCost(run, step, 0.1);
 
   abortRun(run, "SIGINT");
-  const snapshotAfterAbort = readFileSync(join(run.run_dir, "state.json"), "utf-8");
+  const snapshotAfterAbort = readRunRowOf(run.run_dir)?.stateJson;
+  expect(snapshotAfterAbort).toBeDefined();
   // Cross the millisecond boundary: a snapshot rewritten by the late result
   // would differ by its `updatedAt` alone, which a same-millisecond resolve hides.
   await new Promise((resolve) => setTimeout(resolve, 5));
@@ -320,7 +321,7 @@ test("a backend resolving after abort does not rotate the step session nor rewri
   expect(step.fail_kind).toBe("verdict");
   expect(step.fail_cause).toBeUndefined();
   // Nothing of the late result reached the snapshot either.
-  expect(readFileSync(join(run.run_dir, "state.json"), "utf-8")).toBe(snapshotAfterAbort);
+  expect(readRunRowOf(run.run_dir)?.stateJson).toBe(snapshotAfterAbort);
 });
 
 test("an agent attempt killed before its first usage event is an unaccounted spend, not a free one", async () => {

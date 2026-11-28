@@ -1,8 +1,8 @@
 // The status pill, shared by the row, the sheet header and the meta panel.
 //
-// A live launch overrides whatever the disk still says: the process the
-// dashboard spawned is running, even though `state.json` may not have been
-// written yet (spec 5.2). It uses the global `.tag` primitive from
+// A live launch overrides whatever the stored run still says: the process the
+// dashboard spawned is running, even though its first snapshot may not have
+// been saved yet (spec 5.2). It uses the global `.tag` primitive from
 // `styles/tokens.css`, whose per-status colours are keyed on the exact strings
 // the read model sends — not a CSS Module, so every consumer shares one class.
 

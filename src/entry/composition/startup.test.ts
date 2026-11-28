@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { seedRun } from "../../../tests/runs-db.js";
 import { artifact } from "../../definition/dsl/artifact.js";
 import { bashStep, humanReview, pipeline } from "../../definition/dsl.js";
 import type { RunnerArgs } from "../cli-options.js";
 import { buildPipelineContext } from "../../definition/pipeline/context.js";
-import { pipelineRunsDir } from "../../run/record/stores/run-storage.js";
+import type { PersistedRun } from "../../run/persisted.js";
 import { textArtifact } from "../../definition/dsl/artifact.js";
 import { readDecision } from "../../work-items/store/decisions.js";
 import { applyApproval, applyRejection, checkStepBounds } from "./startup.js";
@@ -36,23 +37,19 @@ function approveArgs(overrides: Partial<RunnerArgs> = {}): RunnerArgs {
 
 /** A stopped run under `latest`, its lock held by a live process that is not us. */
 function heldLatestRun(context: ReturnType<typeof approvedContext>): void {
-  const runsDir = pipelineRunsDir("budgeted", "PROJ-9", context);
-  const runDir = join(runsDir, "run-1");
-  mkdirSync(runDir, { recursive: true });
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
+  const runId = `run-${basename(context.cwd)}`;
+  seedRun(
+    {
       schemaVersion: 2,
-      runId: "run-1",
+      runId,
       name: "budgeted",
       pipeline: "budgeted",
       ticket: "PROJ-9",
       status: "STOPPED",
       steps: [{ id: "noop", status: "pending", retries: 0, attempts: [] }],
-    }),
+    } as unknown as PersistedRun,
+    { cwd: context.cwd, specPath: context.config.specPath, latest: true, lock: { pid: process.ppid } },
   );
-  symlinkSync("run-1", join(runsDir, "latest"));
-  writeFileSync(join(runDir, "runner.lock"), JSON.stringify({ pid: process.ppid }));
 }
 
 test("--approve journals only the decision it wrote", async () => {

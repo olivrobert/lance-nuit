@@ -7,7 +7,7 @@ invoke when a plan creates or modifies such a file.
 |---|---|---|
 | Public contract — published extension surface under `src/contracts/` (exported types, ports, registries) | `src/contracts/**/*.ts` | `quality-contract` |
 | CLI command — module exporting a `RunnerCommand` (id, flag, key, desc, run) wired into `COMMANDS` | `src/entry/commands/*.ts` | `quality-command` |
-| File-backed store — `File*Store` / `File*Catalog` class implementing a persistence port | `src/run/record/stores/file-*.ts`, `src/execution/dispatch/file-scan-store.ts`, `src/work-items/store/file-*.ts` | `quality-store` |
+| File-backed store — `File*Store` / `File*Catalog` class implementing a persistence port | `src/run/record/stores/file-*.ts`, `src/work-items/store/file-*.ts` | `quality-store` |
 | Dashboard read model — read-only composer over the runner's state internals | `src/dashboard/read-model/*.ts` | `quality-read-model` |
 | Step execution — module driving one stage of the step loop (admission, attempt, verdict, failure policy, fix loop, nested pipeline) | `src/execution/step/*.ts` | `quality-step` |
 

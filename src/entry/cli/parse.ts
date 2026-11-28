@@ -38,6 +38,10 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
     ui: false,
     failures: false,
     includeChildren: false,
+    exportRuns: false,
+    importRuns: false,
+    migrateRuns: false,
+    dryRun: false,
     typecheck: false,
     typesInstall: false,
     create: false,
@@ -77,7 +81,9 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
     if (FLAGS.some((candidate) => candidate.long === value || candidate.short === value)) {
       throw new CliError(`Option ${token} expects a value (received option ${value}).`);
     }
-    set(spec.key, parseFlagValue(spec, token, value));
+    const parsed = parseFlagValue(spec, token, value);
+    const previous = (args as unknown as Record<string, unknown>)[spec.key];
+    set(spec.key, spec.kind === "repeated" ? [...((previous as string[] | undefined) ?? []), parsed] : parsed);
     // Always use the long form for children: a child never reparses the short alias.
     if (spec.passthrough) args.passthrough.push(spec.long, value);
   }
@@ -210,9 +216,12 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
   if (args.port != null && !args.ui) {
     throw new CliError("Option --port applies to --ui.");
   }
-  if ((args.since || args.failures || args.includeChildren) && !args.stats) {
-    throw new CliError("--since, --failures, and --include-children require --stats.");
+  if ((args.failures || args.includeChildren || (args.since && !args.exportRuns)) && !args.stats) {
+    throw new CliError(
+      "--since, --failures, and --include-children require --stats (--since also applies to export-runs).",
+    );
   }
+  checkRunsDatabaseCommands(args);
   if (args.clean && args.approve) {
     throw new CliError("--clean and --approve are mutually exclusive.");
   }
@@ -263,6 +272,28 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
   }
 
   return args;
+}
+
+/** The runs database commands: each takes its own options and no run option. */
+function checkRunsDatabaseCommands(args: RunnerArgs): void {
+  if ((args.projects || args.out !== undefined) && !args.exportRuns) {
+    throw new CliError("--project and --out require export-runs.");
+  }
+  if (args.remapProjects && !args.importRuns) {
+    throw new CliError("--remap-project requires import-runs.");
+  }
+  if ((args.roots || args.dryRun) && !args.migrateRuns) {
+    throw new CliError("--root and --dry-run require migrate-runs.");
+  }
+  if ([args.exportRuns, args.importRuns, args.migrateRuns].filter(Boolean).length > 1) {
+    throw new CliError("export-runs, import-runs, and migrate-runs are mutually exclusive.");
+  }
+  if (args.importRuns && !args.ticket) {
+    throw new CliError("import-runs requires the bundle file to import.");
+  }
+  if ((args.exportRuns || args.migrateRuns) && args.ticket) {
+    throw new CliError(`${args.exportRuns ? "export-runs" : "migrate-runs"} does not take a positional argument.`);
+  }
 }
 
 /** Convert the raw option value according to its `kind`. */

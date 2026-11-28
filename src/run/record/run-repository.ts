@@ -9,7 +9,7 @@ import type { RunStateStore } from "../storage-ports.js";
 import type { Run, RunStep } from "./run.js";
 import { appendRunEvents } from "./run-journal.js";
 import { RUN_SNAPSHOT_VERSION } from "./schema.js";
-import { FileRunStateStore } from "./stores/file-run-state-store.js";
+import { type NewRunPlacement, SqliteRunStore } from "./stores/sqlite-run-store.js";
 
 /** Extract persistable step state without its definition. */
 function persistedStep(step: RunStep): PersistedStepState {
@@ -76,14 +76,22 @@ function persistedRun(run: Run): PersistedRun {
   };
 }
 
+/** The run's store, or the runs database of the project it runs in; a run that
+ *  does not say where it runs belongs to the project holding its directory. */
+function storeOf(run: Run): RunStateStore {
+  return run.stateStore ?? new SqliteRunStore({ cwd: run.cwd ?? run.run_dir, ticket: run.ticket });
+}
+
 /**
  * Write a complete snapshot through the configured store, optionally paired
- * with the journal events of the same transition. Transactional stores commit
- * both in one `saveWithEvents` call; non-transactional stores persist the
- * snapshot first and then append the events best-effort so the journal never
- * describes a state that was not saved.
+ * with the journal events of the same transition. A transactional store commits
+ * both at once; otherwise the snapshot is persisted first and the events
+ * appended best-effort, so the journal never describes a state that was not saved.
+ *
+ * `created` is the first save of a new run: the database records the run with
+ * its lock and its `latest` selection in the same transaction.
  */
-export function saveRun(run: Run, events?: readonly RunJournalEvent[]): void {
+export function saveRun(run: Run, events?: readonly RunJournalEvent[], created?: NewRunPlacement): void {
   if (run.readOnly) {
     throw new Error(
       `Run ${run.runId ?? run.run_dir} is finished (${run.status}): its snapshot is never written again.`,
@@ -101,12 +109,17 @@ export function saveRun(run: Run, events?: readonly RunJournalEvent[]): void {
     events && events.length > 0 && run.runId
       ? events.map((event) => (event.runId ? event : { ...event, runId: run.runId }))
       : events;
-  const store: RunStateStore = run.stateStore ?? new FileRunStateStore({ pipeline: run.pipeline, ticket: run.ticket });
-  if (stampedEvents && stampedEvents.length > 0 && store.saveWithEvents) {
-    store.saveWithEvents(snapshot, stampedEvents);
+  const store = storeOf(run);
+  const pending = stampedEvents ?? [];
+  if (store instanceof SqliteRunStore) {
+    if (created) store.insertAt(snapshot, run.run_dir, pending, created);
+    else store.saveAt(snapshot, run.run_dir, pending);
     return;
   }
-  if (store instanceof FileRunStateStore) store.saveAt(snapshot, run.run_dir);
-  else store.save(snapshot);
-  if (stampedEvents && stampedEvents.length > 0) appendRunEvents(run, stampedEvents);
+  if (pending.length > 0 && store.saveWithEvents) {
+    store.saveWithEvents(snapshot, pending);
+    return;
+  }
+  store.save(snapshot);
+  if (pending.length > 0) appendRunEvents(run, pending);
 }

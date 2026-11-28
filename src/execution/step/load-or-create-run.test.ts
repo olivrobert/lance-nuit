@@ -1,17 +1,9 @@
 import { expect, test } from "bun:test";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { forgetRun, readRunJson, readRunRowOf, readRunState, runLockPid, seedRun } from "../../../tests/runs-db.ts";
 import { buildPipelineContext } from "../../definition/pipeline/context.js";
 import { allocateAttempt, openAttempt, settleAttempt } from "../../run/record/attempt-lifecycle.js";
 import { openRunLedger, runSpend } from "../../run/record/cost-accounting.js";
@@ -20,10 +12,9 @@ import { readRunEvents } from "../../run/record/run-journal.js";
 import { pendingSteps, resumeDecision } from "../../run/record/run-predicates.js";
 import { saveRun } from "../../run/record/run-repository.js";
 import { selectExplicitRun } from "../../run/record/run-selection.js";
-import { readRunSnapshot } from "../../run/record/run-snapshot.js";
 import { abortRun, finalizeRun, updateStep } from "../../run/record/run-transitions.js";
-import { FileRunStateStore } from "../../run/record/stores/file-run-state-store.js";
-import { resolveRunDir } from "../../run/record/stores/run-storage.js";
+import { allocateRunDir, releaseRun, resolveRunSelection, runStore } from "../../run/record/stores/run-storage.js";
+import type { StoredRunRead } from "../../run/record/stores/sqlite-run-store.js";
 import type { PipelineContext } from "../../shared/language/context.js";
 import { NULL_RUN_OUTPUT } from "../run-output.js";
 import { type LoadOrCreateRunOptions, loadOrCreateRun } from "./load-or-create-run.js";
@@ -46,54 +37,49 @@ test("resume: a selected snapshot disappearing before the final read does not in
   const root = mkdtempSync(join(tmpdir(), "resume-selection-race-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-race" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-race", undefined, true, ctx);
   const { run: initial } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-race",
-    runDir: dir,
-    fresh: false,
+    fresh: true,
     context: ctx,
     worktree: false,
   });
   updateStep(initial, initial.steps[0]!, "failed", "interrupted");
-  unlinkSync(join(dir, "runner.lock"));
+  const runId = initial.runId!;
+  releaseRun(runId);
 
-  const file = new FileRunStateStore({ context: ctx, ticket: "T-race", pipeline: "p" });
-  const stateStore = {
-    load: file.load.bind(file),
-    loadLatest: file.loadLatest.bind(file),
-    save: file.save.bind(file),
-    resolveRunDirSelection: (...args: Parameters<FileRunStateStore["resolveRunDirSelection"]>) => {
-      const selected = file.resolveRunDirSelection(...args);
-      if (selected.selectedSnapshot) unlinkSync(join(selected.dir, "state.json"));
-      return selected;
-    },
+  // The run vanishes between the selection of `latest` and the final read.
+  const stateStore = runStore({ context: ctx, ticket: "T-race" });
+  const readStored = stateStore.readStored.bind(stateStore);
+  stateStore.readStored = (id: string): StoredRunRead => {
+    forgetRun(id);
+    return readStored(id);
   };
 
   await expect(
     loadOrCreateRun({ pipelinePath: path, ticket: "T-race", fresh: false, context: ctx, stateStore, worktree: false }),
   ).rejects.toThrow(/is missing/);
-  expect(existsSync(join(dir, "state.json"))).toBe(false);
-  expect(existsSync(join(dir, "runner.lock"))).toBe(false);
+  expect(readRunRowOf(runId)).toBeNull();
+  expect(runStore({ context: ctx }).listStored()).toEqual([]);
 });
 
-test("resume: an explicit selection whose directory disappears does not recreate it or repoint latest", async () => {
+test("resume: an explicit selection whose run disappears does not recreate it or its directory", async () => {
   const root = mkdtempSync(join(tmpdir(), "resume-explicit-selection-race-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-explicit" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-explicit", undefined, true, ctx);
   const { run: initial } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-explicit",
-    runDir: dir,
-    fresh: false,
+    fresh: true,
     context: ctx,
     worktree: false,
   });
   updateStep(initial, initial.steps[0]!, "failed", "interrupted");
   if (!initial.runId) throw new Error("fixture run must have an id");
   const runId = initial.runId;
+  const dir = initial.run_dir;
   const selection = selectExplicitRun("p", "T-explicit", runId, ctx);
+  forgetRun(runId);
   rmSync(dir, { recursive: true, force: true });
 
   await expect(
@@ -108,14 +94,15 @@ test("resume: an explicit selection whose directory disappears does not recreate
     }),
   ).rejects.toThrow(/is missing/);
   expect(existsSync(dir)).toBe(false);
-  expect(readlinkSync(join(root, ".lance-nuit", "work-items", "T-explicit", "runs", "p", "latest"))).toBe(runId);
+  expect(readRunRowOf(runId)).toBeNull();
+  expect(runLockPid(runId)).toBeNull();
 });
 
 test("resume: a guard stop is kept until --budget approves more spend", async () => {
   const root = mkdtempSync(join(tmpdir(), "resume-budget-stop-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-3" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-3", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-3", ctx);
   const run = writable(
     (
       await loadOrCreateRun({
@@ -130,7 +117,7 @@ test("resume: a guard stop is kept until --budget approves more spend", async ()
   );
   run.budget_exceeded = true;
   updateStep(run, run.steps[0]!, "failed", "process killed: budget exceeded");
-  expect(readRunSnapshot(join(dir, "state.json"))?.budget_exceeded).toBe(true);
+  expect(readRunState(dir)?.budget_exceeded).toBe(true);
 
   // A plain resume inherits the stop: the ledger may read the ceiling as free room.
   const { run: resumed } = await loadOrCreateRun({
@@ -161,19 +148,18 @@ test("resume: SIGINT after the last step but before finalizeRun keeps the same r
   const root = mkdtempSync(join(tmpdir(), "resume-abort-settled-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-1" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-1", undefined, true, ctx);
   const { run } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-1",
-    runDir: dir,
-    fresh: false,
+    fresh: true,
     context: ctx,
     worktree: false,
   });
+  const dir = run.run_dir;
   for (const step of run.steps) updateStep(run, step, "done");
   abortRun(run, "SIGINT");
 
-  const snapshot = readRunSnapshot(join(dir, "state.json"))!;
+  const snapshot = readRunState(dir)!;
   expect(snapshot.status).toBe("ABORTED");
   expect(pendingSteps(snapshot)).toHaveLength(0);
 
@@ -181,7 +167,7 @@ test("resume: SIGINT after the last step but before finalizeRun keeps the same r
   // finalizeRun. Discarding it would replay — and repay — the whole pipeline in
   // a brand new directory, with no warning (nothing remains to report).
   expect(resumeDecision(snapshot)).toEqual({ resume: true });
-  expect(resolveRunDir("p", "T-1", undefined, false, ctx)).toBe(dir);
+  expect(resolveRunSelection("p", "T-1", false, ctx)).toMatchObject({ kind: "resume", dir });
 
   // Hydrated as a live run, so the next invocation can finalize it. Loaded as
   // terminal, a child run in this state fails its parent on every resume.
@@ -201,7 +187,7 @@ test("a run records where it executes, so a reader finds its artifacts", async (
   const root = mkdtempSync(join(tmpdir(), "run-location-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-4" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-4", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-4", ctx);
 
   await loadOrCreateRun({
     pipelinePath: path,
@@ -211,7 +197,7 @@ test("a run records where it executes, so a reader finds its artifacts", async (
     context: ctx,
     worktree: false,
   });
-  const created = readRunSnapshot(join(dir, "state.json"))!;
+  const created = readRunState(dir)!;
   expect(created.cwd).toBe(root);
   expect(created.worktree).toBe(false);
 
@@ -227,7 +213,7 @@ test("a run records where it executes, so a reader finds its artifacts", async (
     context: worktreeCtx,
     worktree: true,
   });
-  const resumed = readRunSnapshot(join(dir, "state.json"))!;
+  const resumed = readRunState(dir)!;
   expect(resumed.cwd).toBe(worktree);
   expect(resumed.worktree).toBe(true);
 });
@@ -255,7 +241,7 @@ test("resume: a step interrupted by a crash stops the run instead of replaying, 
   const root = mkdtempSync(join(tmpdir(), "resume-interrupted-stop-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-6c" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-6c", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-6c", ctx);
   crashDuring(
     (
       await loadOrCreateRun({
@@ -283,7 +269,7 @@ test("resume: a step interrupted by a crash stops the run instead of replaying, 
   expect(outcome.stopped).toBe(true);
   expect(first.spawned).toEqual([]);
   finalizeRun(resumed, outcome);
-  const snapshot = readRunSnapshot(join(dir, "state.json"))!;
+  const snapshot = readRunState(dir)!;
   expect(snapshot.status).toBe("STOPPED");
   expect(snapshot.outcome).toMatchObject({ phase: "a", resumable: true, stop: { kind: "needs-decision" } });
   expect(snapshot.outcome?.reason).toMatch(/\ba\b.*--replay-interrupted/s);
@@ -327,7 +313,7 @@ for (const option of ["replayInterrupted", "rerunOnResume"]) {
   .add(actionStep({ id: "a", name: "a", run: () => {}, describe: "a", ${option}: true, output: [textArtifact("a.txt")] }))
   .build();`,
     );
-    const dir = resolveRunDir("p", "T-6d", undefined, true, ctx);
+    const dir = allocateRunDir("p", "T-6d", ctx);
     crashDuring(
       (
         await loadOrCreateRun({
@@ -414,7 +400,7 @@ test("resume: a mid-step .maxCost() kill stops the run, and its cost is read bac
   const root = mkdtempSync(join(tmpdir(), "resume-maxcost-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-8" });
   const path = budgetedPipelineFile(root, 1);
-  const dir = resolveRunDir("p", "T-8", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-8", ctx);
   const { run } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-8",
@@ -443,7 +429,7 @@ test("resume: a mid-step .maxCost() kill stops the run, and its cost is read bac
   expect(first.spawned).toEqual(["a"]);
   expect(run.steps.map((step) => step.status)).toEqual(["failed", "pending", "pending"]);
 
-  const snapshot = readRunSnapshot(join(dir, "state.json"))!;
+  const snapshot = readRunState(dir)!;
   expect(snapshot.budget_exceeded).toBe(true);
   expect(snapshot.max_cost_usd).toBe(1);
   expect(snapshot.steps[0]?.control?.total_cost_usd).toBe(0.9);
@@ -474,7 +460,7 @@ test("resume: an accounting stop resists a plain resume and --budget, and only -
   const root = mkdtempSync(join(tmpdir(), "resume-unmetered-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-9" });
   const path = budgetedPipelineFile(root, 5);
-  const dir = resolveRunDir("p", "T-9", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-9", ctx);
   const { run } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-9",
@@ -493,7 +479,7 @@ test("resume: an accounting stop resists a plain resume and --budget, and only -
   expect(first.spawned).toEqual(["a"]);
   expect(run.steps.map((step) => step.status)).toEqual(["done", "pending", "pending"]);
 
-  const stopped = readRunSnapshot(join(dir, "state.json"))!;
+  const stopped = readRunState(dir)!;
   expect(stopped.cost_unaccounted).toBe(true);
   expect(stopped.allow_unmetered).toBeUndefined();
 
@@ -544,7 +530,7 @@ test("resume: an accounting stop resists a plain resume and --budget, and only -
     worktree: false,
   });
   expect(authorized.allow_unmetered).toBe(true);
-  expect(readRunSnapshot(join(dir, "state.json"))?.allow_unmetered).toBe(true);
+  expect(readRunState(dir)?.allow_unmetered).toBe(true);
   // The authorization never launders the uncertainty: the latch stays set and the
   // totals stay a lower bound.
   expect(authorized.cost_unaccounted).toBe(true);
@@ -574,7 +560,7 @@ test("resume: --budget on a run that was uncapped when it spent unpriced tokens 
   const root = mkdtempSync(join(tmpdir(), "resume-unmetered-late-cap-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-12" });
   const path = budgetedPipelineFile(root);
-  const dir = resolveRunDir("p", "T-12", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-12", ctx);
 
   // No ceiling: the unpriced attempt is warned about, latched, and the run goes
   // on. There is nothing for the uncertainty to invalidate.
@@ -594,7 +580,7 @@ test("resume: --budget on a run that was uncapped when it spent unpriced tokens 
   const outcome = await executeRunSteps(run, { resuming: false }, first.deps, ctx);
   expect(outcome.costUnaccounted).toBe(false);
   expect(first.spawned).toEqual(["a", "b"]);
-  expect(readRunSnapshot(join(dir, "state.json"))?.cost_unaccounted).toBe(true);
+  expect(readRunState(dir)?.cost_unaccounted).toBe(true);
 
   // `--budget 10` introduces the ceiling the run never had. The latch describes
   // the SPEND, not the previous verdict, so it applies to the new ceiling at
@@ -638,7 +624,7 @@ test("resume: a fresh run inherits neither the authorization nor the accounting 
   const root = mkdtempSync(join(tmpdir(), "resume-unmetered-fresh-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-10" });
   const path = budgetedPipelineFile(root, 5);
-  const dir = resolveRunDir("p", "T-10", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-10", ctx);
   const { run: authorized } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-10",
@@ -651,7 +637,7 @@ test("resume: a fresh run inherits neither the authorization nor the accounting 
   expect(authorized.allow_unmetered).toBe(true);
   const first = countingDeps(ctx, [{ ok: true, stats: { duration_ms: 1, total_cost_usd: 1, cost_unknown: true } }]);
   await executeRunSteps(authorized, { resuming: false }, first.deps, ctx);
-  expect(readRunSnapshot(join(dir, "state.json"))?.cost_unaccounted).toBe(true);
+  expect(readRunState(dir)?.cost_unaccounted).toBe(true);
 
   // `--fresh` is a new run, not a continuation: it starts strict, with no spend
   // and no authorization to inherit from the run it replaces.
@@ -671,7 +657,7 @@ test("resume: an authorized run still stops when the spend it could price reache
   const root = mkdtempSync(join(tmpdir(), "resume-unmetered-ceiling-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-11" });
   const path = budgetedPipelineFile(root, 1);
-  const dir = resolveRunDir("p", "T-11", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-11", ctx);
   const { run } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-11",
@@ -701,7 +687,7 @@ test("resume: loading the same run twice neither adds spend nor reuses an attemp
   const root = mkdtempSync(join(tmpdir(), "resume-repeated-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-twice" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-twice", undefined, true, ctx);
+  const dir = allocateRunDir("p", "T-twice", ctx);
   const { run } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-twice",
@@ -752,17 +738,15 @@ test("resume: a definition that dropped a persisted step refuses and gives the r
   const root = mkdtempSync(join(tmpdir(), "resume-removed-step-lock-"));
   const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-removed" });
   const path = pipelineFile(root);
-  const dir = resolveRunDir("p", "T-removed", undefined, true, ctx);
   const { run } = await loadOrCreateRun({
     pipelinePath: path,
     ticket: "T-removed",
-    runDir: dir,
-    fresh: false,
+    fresh: true,
     context: ctx,
     worktree: false,
   });
   updateStep(run, run.steps[0]!, "failed", "interrupted");
-  unlinkSync(join(dir, "runner.lock"));
+  releaseRun(run.runId!);
   const trimmed = join(root, "p-trimmed.ts");
   writeFileSync(
     trimmed,
@@ -775,7 +759,7 @@ test("resume: a definition that dropped a persisted step refuses and gives the r
   await expect(
     loadOrCreateRun({ pipelinePath: trimmed, ticket: "T-removed", fresh: false, context: ctx, worktree: false }),
   ).rejects.toThrow(/removed or renamed persisted step\(s\): c/);
-  expect(existsSync(join(dir, "runner.lock"))).toBe(false);
+  expect(runLockPid(run.runId!)).toBeNull();
 });
 
 test("selectors persist nothing: a resume drops the exclusion an older runner left in the snapshot", async () => {
@@ -783,7 +767,7 @@ test("selectors persist nothing: a resume drops the exclusion an older runner le
   try {
     const ctx = buildPipelineContext({ ...builtinRegistries(), cwd: root, ticket: "T-inh" });
     const path = pipelineFile(root);
-    const dir = resolveRunDir("p", "T-inh", undefined, true, ctx);
+    const dir = allocateRunDir("p", "T-inh", ctx);
     const { run } = await loadOrCreateRun({
       pipelinePath: path,
       ticket: "T-inh",
@@ -793,10 +777,9 @@ test("selectors persist nothing: a resume drops the exclusion an older runner le
       worktree: false,
     });
     expect(run.steps.map((step) => step.status)).toEqual(["pending", "pending", "pending"]);
-    const statePath = join(dir, "state.json");
-    const legacy = JSON.parse(readFileSync(statePath, "utf8"));
+    const legacy = readRunJson(dir);
     legacy.steps[1] = { ...legacy.steps[1], status: "skipped", excluded: true };
-    writeFileSync(statePath, JSON.stringify(legacy));
+    seedRun(legacy, { cwd: root, logDir: dir });
 
     const resumed = writable(
       (
@@ -813,7 +796,7 @@ test("selectors persist nothing: a resume drops the exclusion an older runner le
     // b stays skipped, which the loop re-admits like any settled step.
     expect(resumed.steps.map((step) => step.status)).toEqual(["pending", "skipped", "pending"]);
     saveRun(resumed);
-    const persisted = readRunSnapshot(statePath)!;
+    const persisted = readRunState(dir)!;
     expect(persisted.steps.some((step) => "excluded" in step)).toBe(false);
     expect("reconcile" in persisted).toBe(false);
   } finally {

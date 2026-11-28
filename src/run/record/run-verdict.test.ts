@@ -7,8 +7,7 @@ import type { Run } from "./run.js";
 import { makeRunStep } from "./run-step.js";
 import { finalizeRun } from "./run-transitions.js";
 import { isResumableStatus } from "./run-status.js";
-import { deriveRunStatus } from "./run-verdict.js";
-import { projectRunStatsEntry } from "../stats/run-stats-projector.js";
+import { deriveRunStatus, recordedVerdict } from "./run-verdict.js";
 
 function snapshot(partial: Partial<PersistedRun>): PersistedRun {
   return {
@@ -97,12 +96,12 @@ const CASES: Array<{
 ];
 
 for (const { label, steps, extra } of CASES) {
-  test(`finalizeRun and the stats projection agree — ${label}`, () => {
+  test(`finalizeRun and a reader of an unstamped snapshot agree — ${label}`, () => {
     const finalized = runFixture(steps, extra);
     finalizeRun(finalized);
-    const projected = projectRunStatsEntry(runFixture(steps, extra));
+    const read = recordedVerdict(runFixture(steps, extra));
 
-    expect(projected.status).toBe(finalized.status as typeof projected.status);
-    expect(projected.outcome.resumable).toBe(finalized.outcome!.resumable);
+    expect(read).toBe(finalized.status as typeof read);
+    expect(isResumableStatus(read)).toBe(finalized.outcome!.resumable);
   });
 }

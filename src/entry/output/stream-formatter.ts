@@ -4,7 +4,9 @@
 // and the current pipeline step (from `pipeline-step` custom events).
 //
 // Usage (preferred, reactive through tail -f):
-//   tail -F <stream-file> | bun stream-formatter.ts
+//   tail -F <stream-file> | bun stream-formatter.ts [--auto-close]
+//
+// With --auto-close, the `runner.finished` marker ends the formatter.
 
 import { createReadStream, existsSync, statSync, watch } from "node:fs";
 import { createInterface } from "node:readline";
@@ -37,10 +39,12 @@ interface FormatterState {
   step: PipelineStep | undefined;
   /** Context occupancy per step id; `undefined` for telemetry naming no step. */
   pct: Map<string | undefined, number>;
+  /** Exit on the run's terminal marker instead of waiting for more lines. */
+  autoClose: boolean;
 }
 
-function newFormatterState(): FormatterState {
-  return { step: undefined, pct: new Map() };
+function newFormatterState(autoClose: boolean): FormatterState {
+  return { step: undefined, pct: new Map(), autoClose };
 }
 
 /** The occupancy rides along with the tool call it was measured on. */
@@ -57,6 +61,13 @@ function writeLine(s: string): void {
 function processEvent(state: FormatterState, rawEvent: unknown): void {
   const obj = record(rawEvent);
   if (!obj) return;
+
+  if (obj.type === "runner.finished") {
+    writeLine("");
+    writeLine(bold(`━━━ run finished: ${stringValue(obj.status) ?? "?"} ━━━`));
+    if (state.autoClose) process.exit(0);
+    return;
+  }
 
   if (obj.type === "pipeline-step") {
     const name = stringValue(obj.name);
@@ -124,8 +135,9 @@ function processLine(state: FormatterState, line: string): void {
 }
 
 function main(): void {
-  const state = newFormatterState();
-  const streamFile = process.argv[2];
+  const args = process.argv.slice(2);
+  const state = newFormatterState(args.includes("--auto-close"));
+  const streamFile = args.find((arg) => !arg.startsWith("--"));
 
   if (!streamFile) {
     // Stdin mode (recommended): `tail -F <file> | stream-formatter`

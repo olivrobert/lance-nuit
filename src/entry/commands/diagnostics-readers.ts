@@ -1,7 +1,7 @@
 //
-// Human-facing inspection of persisted runs. These readers deliberately walk only the
-// durable `runs/<pipeline>/<runId>` tree; they never consult the old run layout or
-// the central history file as a substitute for a work-item snapshot.
+// Human-facing inspection of persisted runs. These readers take the runs the run
+// record stores for the project, and read logs from each run's log directory;
+// they never consult the central history as a substitute for a run's snapshot.
 
 import { realpathSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
@@ -170,7 +170,7 @@ function plural(count: number, singular: string, pluralForm = `${singular}s`): s
 }
 
 /** Journal counts, on one line of `--inspect`. The journal is a trace, never the
- *  run's record: these counts judge nothing about the run, which `state.json`
+ *  run's record: these counts judge nothing about the run, which its snapshot
  *  alone describes. Uncontracted lines (the `unknown` count) are reported as
  *  ignored; `invalid` and `skipped` only appear when non-zero. */
 function journalLine(record: RunRecord): string {
@@ -506,9 +506,9 @@ export function logsForTicket(
 /**
  * Journal health of one run.
  *
- * `events.jsonl` is also the live feed, so `unknown` is the normal case and
- * dominates a real journal: the live-feed lines and the raw backend stream are
- * outside the journal contract by design. `invalid` is the number that matters —
+ * A journal written before the live feed moved to `feed.jsonl` interleaves it,
+ * so there `unknown` is the normal case: the live-feed lines and the raw backend
+ * stream are outside the journal contract by design. `invalid` is the number that matters —
  * a contracted type whose payload the schema refused. On a `step.attempt.*` it
  * means an attempt is missing from the projection, which restarts the numbering
  * on resume and overwrites the logs of the previous attempts. Any non-zero value

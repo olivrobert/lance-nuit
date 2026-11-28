@@ -1,38 +1,58 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  realpathSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
-import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
-import { NULL_RUN_OUTPUT } from "../../execution/run-output.js";
-import { executeRunSteps, type StepLoopDeps } from "../../execution/step/step-loop.js";
+import {
+  forgetRun,
+  readRunJson,
+  readRunRowOf,
+  readRunState,
+  readStoredEvents,
+  seedRun,
+} from "../../../tests/runs-db.ts";
 import { artifact, textArtifact } from "../../definition/dsl/artifact.js";
+import { buildPipelineContext } from "../../definition/pipeline/context.js";
+import { inspectTicket, logsForTicket } from "../../entry/commands/diagnostics-readers.js";
+import { cleanLogs } from "../../entry/commands/log-cleaner.js";
+import { NULL_RUN_OUTPUT } from "../../execution/run-output.js";
+import { loadOrCreateRun } from "../../execution/step/load-or-create-run.js";
+import { executeRunSteps, type StepLoopDeps } from "../../execution/step/step-loop.js";
 import { loadPipelineConfig } from "../../shared/env/config.js";
 import type { ArtifactRef, WorkItemArtifactStore } from "../../shared/language/artifact-ports.js";
-import type { Run } from "./run.js";
-import { buildPipelineContext } from "../../definition/pipeline/context.js";
-import { makeRunStep } from "./run-step.js";
+import type { PipelineContext } from "../../shared/language/context.js";
 import {
   decisionMatchesArtifact,
   readDecision,
   readDecisionAt,
   recordApproval,
 } from "../../work-items/store/decisions.js";
-import { inspectTicket, logsForTicket } from "../../entry/commands/diagnostics-readers.js";
-import { cleanLogs } from "../../entry/commands/log-cleaner.js";
+import { withRunsDb } from "../db/index.js";
+import type { PersistedRun } from "../persisted.js";
+import type { Run } from "./run.js";
 import { appendRunEvent, readRunEvents } from "./run-journal.js";
-import { emitRunStats } from "../stats/index.js";
 import { saveRun } from "./run-repository.js";
-import { createRunId, latestRunDir, readRunFile, resolveRunDir } from "./stores/run-storage.js";
+import { makeRunStep } from "./run-step.js";
+import { createRunId, createRunStateStore, resolveRunSelection, thisRunLockHolder } from "./stores/run-storage.js";
+
+/** The directory the next invocation of `pipeline` would run in. */
+function runDirFor(pipeline: string, ticket: string | undefined, fresh: boolean, ctx: PipelineContext): string {
+  return resolveRunSelection(pipeline, ticket, fresh, ctx).dir;
+}
+
+/** The first save of a new run, as the opening does it: with its lock and its `latest` selection. */
+const AS_NEW_RUN = () => ({ lock: thisRunLockHolder(), latest: true });
+
+/** Store `state` as the snapshot of the run in `runDir`, as an older release left it. */
+function writeSnapshot(root: string, runDir: string, state: Record<string, unknown>): void {
+  forgetRun(String(state.runId));
+  seedRun(state as unknown as PersistedRun, { cwd: root, logDir: runDir });
+}
+
+/** Age the stored snapshot of the run in `runDir`. */
+function backdate(root: string, runDir: string): void {
+  seedRun({ ...readRunJson(runDir), updatedAt: "2020-01-01T00:00:00.000Z" }, { cwd: root, logDir: runDir });
+}
 
 const refactoringArtifact = textArtifact("refactoring.md");
 const lotsArtifact = artifact("lots.json", (value) => value);
@@ -78,12 +98,13 @@ function contextFor(root: string, ticket = "PROJ-1") {
 function runFor(root: string, ticket = "PROJ-1", runDir = join(root, "run")): Run {
   return {
     schemaVersion: 2,
-    runId: "20260731T120000.000Z-feature-abcdef",
+    runId: basename(runDir),
     name: "feature",
     ticket,
     pipeline: "feature",
     pipeline_path: "pipelines/feature.ts",
     run_dir: runDir,
+    stateStore: createRunStateStore({ cwd: root }),
     createdAt: "2026-07-31T12:00:00.000Z",
     updatedAt: "2026-07-31T12:00:01.000Z",
     status: "PASS",
@@ -105,7 +126,7 @@ test("persisted format: a damaged latest snapshot is never replaced implicitly",
     "20260730T071536.145Z-feature-123456",
   );
 
-  const featureDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const featureDir = runDirFor("feature", "PROJ-1", false, ctx);
   const feature = runFor(root, "PROJ-1", featureDir);
   feature.status = "FAIL";
   feature.outcome = {
@@ -115,25 +136,24 @@ test("persisted format: a damaged latest snapshot is never replaced implicitly",
     resumable: true,
   };
   feature.steps[0]!.status = "failed";
-  saveRun(feature);
+  saveRun(feature, [], AS_NEW_RUN());
 
-  const resumedFeatureDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
-  const qualityDir = resolveRunDir("quality", "PROJ-1", undefined, false, ctx);
+  const resumedFeatureDir = runDirFor("feature", "PROJ-1", false, ctx);
+  const qualityDir = runDirFor("quality", "PROJ-1", false, ctx);
 
   expect(resumedFeatureDir).toBe(featureDir);
   expect(qualityDir).not.toBe(featureDir);
-  expect(readlinkSync(join(root, ".lance-nuit/work-items/PROJ-1/runs/feature/latest"))).toBe(basename(featureDir));
-  expect(readlinkSync(join(root, ".lance-nuit/work-items/PROJ-1/runs/quality/latest"))).toBe(basename(qualityDir));
-  expect(latestRunDir("feature", "PROJ-1", ctx)).toBe(realpathSync(featureDir));
-  expect(latestRunDir("quality", "PROJ-1", ctx)).toBe(realpathSync(qualityDir));
+  expect(readRunRowOf(featureDir)?.isLatest).toBe(true);
+  // A new run is selected with its first save, not with its directory.
+  expect(readRunRowOf(qualityDir)).toBeNull();
   expect(existsSync(join(featureDir, "feature.json"))).toBe(false);
-  expect(readRunFile(join(featureDir, "state.json"))?.schemaVersion).toBe(2);
+  expect(readRunState(featureDir)?.schemaVersion).toBe(2);
 });
 
 test("persisted format: the stop cause and the run location round-trip without a schema bump", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-stop-location-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   run.status = "STOPPED";
   run.stopped_reason = "escalated: plan needs a decision";
@@ -148,16 +168,16 @@ test("persisted format: the stop cause and the run location round-trip without a
   run.cwd = join(root, "worktree");
   saveRun(run);
 
-  const saved = readRunFile(join(runDir, "state.json"))!;
+  const saved = readRunState(runDir)!;
   expect(saved.schemaVersion).toBe(2);
   expect(saved.outcome?.stop).toEqual({ subject: "plan", kind: "needs-decision", detail: "plan needs a decision" });
   expect(saved.worktree).toBe(true);
   expect(saved.cwd).toBe(join(root, "worktree"));
 
   // The fields are optional: a snapshot that omits them still reads.
-  const minimal = runFor(root, "PROJ-1", resolveRunDir("minimal", "PROJ-1", undefined, false, ctx));
+  const minimal = runFor(root, "PROJ-1", runDirFor("minimal", "PROJ-1", false, ctx));
   saveRun(minimal);
-  const savedMinimal = readRunFile(join(minimal.run_dir, "state.json"))!;
+  const savedMinimal = readRunState(minimal.run_dir)!;
   expect(savedMinimal.schemaVersion).toBe(2);
   expect(savedMinimal.outcome?.stop).toBeUndefined();
   expect(savedMinimal.worktree).toBeUndefined();
@@ -167,7 +187,7 @@ test("persisted format: the stop cause and the run location round-trip without a
 test("persisted format: the cost stop kind round-trips, and a snapshot written without it still reads", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-stopkind-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   run.status = "FAIL";
   run.outcome = {
@@ -180,16 +200,16 @@ test("persisted format: the cost stop kind round-trips, and a snapshot written w
   };
   saveRun(run);
 
-  const saved = readRunFile(join(runDir, "state.json"))!;
+  const saved = readRunState(runDir)!;
   expect(saved.schemaVersion).toBe(2);
   expect(saved.outcome?.stopKind).toBe("budget-exceeded");
   // Additive and optional, so no schema bump: an outcome written before the field
   // existed still validates, and reads as "no cost stop claimed".
-  const minimal = runFor(root, "PROJ-1", resolveRunDir("minimal-stopkind", "PROJ-1", undefined, false, ctx));
+  const minimal = runFor(root, "PROJ-1", runDirFor("minimal-stopkind", "PROJ-1", false, ctx));
   minimal.status = "FAIL";
   minimal.outcome = { phase: "implement", reason: "exit 1", logPath: null, resumable: true };
   saveRun(minimal);
-  const savedMinimal = readRunFile(join(minimal.run_dir, "state.json"))!;
+  const savedMinimal = readRunState(minimal.run_dir)!;
   expect(savedMinimal.schemaVersion).toBe(2);
   expect(savedMinimal.outcome?.reason).toBe("exit 1");
   expect(savedMinimal.outcome?.stopKind).toBeUndefined();
@@ -198,7 +218,7 @@ test("persisted format: the cost stop kind round-trips, and a snapshot written w
 test("persisted format: fail_cause round-trips on the step and the outcome, and a snapshot without it still reads", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-failcause-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   run.status = "FAIL";
   run.steps[0]!.status = "failed";
@@ -215,7 +235,7 @@ test("persisted format: fail_cause round-trips on the step and the outcome, and 
   };
   saveRun(run);
 
-  const saved = readRunFile(join(runDir, "state.json"))!;
+  const saved = readRunState(runDir)!;
   expect(saved.schemaVersion).toBe(2);
   expect(saved.steps?.[0]?.fail_cause).toBe("blocked");
   expect(saved.outcome?.failCause).toBe("blocked");
@@ -229,13 +249,13 @@ test("persisted format: fail_cause round-trips on the step and the outcome, and 
 
   // Additive and optional, so no schema bump: a snapshot written before the
   // field existed still validates, and reads as "no such cause".
-  const minimal = runFor(root, "PROJ-1", resolveRunDir("minimal-failcause", "PROJ-1", undefined, false, ctx));
+  const minimal = runFor(root, "PROJ-1", runDirFor("minimal-failcause", "PROJ-1", false, ctx));
   minimal.status = "FAIL";
   minimal.steps[0]!.status = "failed";
   minimal.steps[0]!.fail_kind = "technical";
   minimal.outcome = { phase: "quality.tests", reason: "exit 1", logPath: null, resumable: true, failKind: "technical" };
   saveRun(minimal);
-  const savedMinimal = readRunFile(join(minimal.run_dir, "state.json"))!;
+  const savedMinimal = readRunState(minimal.run_dir)!;
   expect(savedMinimal.schemaVersion).toBe(2);
   expect(savedMinimal.steps?.[0]?.fail_kind).toBe("technical");
   expect(savedMinimal.steps?.[0]?.fail_cause).toBeUndefined();
@@ -245,13 +265,13 @@ test("persisted format: fail_cause round-trips on the step and the outcome, and 
 test("persisted format: keeps a RUNNING snapshot with all steps settled for finalization", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-final-step-window-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   run.status = "RUNNING";
   run.outcome = undefined;
-  saveRun(run);
+  saveRun(run, [], AS_NEW_RUN());
 
-  const selected = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const selected = runDirFor("feature", "PROJ-1", false, ctx);
 
   expect(selected).toBe(runDir);
 });
@@ -259,11 +279,12 @@ test("persisted format: keeps a RUNNING snapshot with all steps settled for fina
 test("persisted format: validates the contract", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-journal-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   const step = run.steps[0]!;
 
   expect(readRunEvents(runDir)).toEqual([]);
+  saveRun(run);
 
   const firstLog = join(runDir, "steps", "quality.tests", "attempt-001", "output.log");
   const secondLog = join(runDir, "steps", "quality.tests", "attempt-002", "output.log");
@@ -295,7 +316,7 @@ test("persisted format: validates the contract", () => {
   appendRunEvent(run, "step.attempt.finished", { stepId: step.id, attempt: 2, status: "done" });
   saveRun(run);
 
-  const saved = readRunFile(join(runDir, "state.json"));
+  const saved = readRunState(runDir);
   expect(saved?.schemaVersion).toBe(2);
   expect(saved?.runId).toBe(run.runId);
   expect(saved?.steps[0]?.attempts?.map((attempt) => attempt.attempt)).toEqual([1, 2]);
@@ -309,14 +330,14 @@ test("persisted format: validates the contract", () => {
     "step.attempt.started",
     "step.attempt.finished",
   ]);
-  expect(readFileSync(join(runDir, "events.jsonl"), "utf-8").split("\n").filter(Boolean)).toHaveLength(4);
+  expect(readStoredEvents(runDir)).toHaveLength(4);
 });
 
-test("persisted format: validates the contract", () => {
-  for (const snapshot of ["absent", "corrompu"] as const) {
-    const root = mkdtempSync(join("/tmp", `pipeline-state-latest-${snapshot}-`));
+test("persisted format: a damaged latest snapshot is refused, never replaced by a new run", () => {
+  for (const damage of ["malformed", "incompatible"] as const) {
+    const root = mkdtempSync(join("/tmp", `pipeline-state-latest-${damage}-`));
     const ctx = contextFor(root);
-    const firstDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+    const firstDir = runDirFor("feature", "PROJ-1", false, ctx);
     const run = runFor(root, "PROJ-1", firstDir);
     run.status = "FAIL";
     run.steps[0]!.status = "failed";
@@ -326,16 +347,19 @@ test("persisted format: validates the contract", () => {
       logPath: null,
       resumable: true,
     };
-    saveRun(run);
+    saveRun(run, [], AS_NEW_RUN());
 
-    const statePath = join(firstDir, "state.json");
-    if (snapshot === "absent") unlinkSync(statePath);
-    else writeFileSync(statePath, "{ truncated snapshot");
-
-    expect(() => resolveRunDir("feature", "PROJ-1", undefined, false, ctx)).toThrow(
-      snapshot === "absent" ? /is missing/ : /invalid JSON/,
+    const damaged = damage === "malformed" ? { steps: "none" } : { schemaVersion: 99 };
+    withRunsDb({}, (db) =>
+      db
+        .query("UPDATE runs SET state_json = json_patch(state_json, ?) WHERE run_id = ?")
+        .run(JSON.stringify(damaged), run.runId!),
     );
-    expect(readlinkSync(join(root, ".lance-nuit/work-items/PROJ-1/runs/feature/latest"))).toBe(basename(firstDir));
+
+    expect(() => runDirFor("feature", "PROJ-1", false, ctx)).toThrow(
+      damage === "malformed" ? /malformed run snapshot/ : /unsupported schema version/,
+    );
+    expect(readRunRowOf(firstDir)?.isLatest).toBe(true);
   }
 });
 
@@ -481,7 +505,7 @@ test("persisted format: validates the contract", async () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-stats-"));
   const ctx = contextFor(root);
   mkdirSync(ctx.paths.artifactsDir!, { recursive: true });
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   const logPath = join(runDir, "steps", "quality.tests", "attempt-001", "output.log");
   mkdirSync(join(runDir, "steps", "quality.tests", "attempt-001"), { recursive: true });
@@ -498,51 +522,29 @@ test("persisted format: validates the contract", async () => {
   ];
   saveRun(run);
 
-  const centralPath = emitRunStats(run, { projRoot: root, context: ctx });
-  expect(centralPath).toBe(join(root, ".lance-nuit/pipeline-history/runs.jsonl"));
-  expect(readFileSync(centralPath!, "utf-8").trim().split("\n")).toHaveLength(1);
-  expect(existsSync(join(root, ".lance-nuit/work-items/PROJ-1/run-stats"))).toBe(false);
   expect(await inspectTicket(ctx, "PROJ-1")).toContain(`Run ${run.runId}`);
   expect(logsForTicket(ctx, "PROJ-1", "quality.tests")).toContain("tests passed");
-
-  run.status = "FAIL";
-  run.outcome = {
-    phase: "quality.tests",
-    reason: "second projection",
-    logPath: "steps/quality.tests/attempt-001/output.log",
-    resumable: true,
-  };
-  emitRunStats(run, { projRoot: root, context: ctx });
-  const history = readFileSync(centralPath!, "utf-8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  expect(history).toHaveLength(1);
-  expect(history[0].status).toBe("FAIL");
 });
 
 test("persisted format: validates the contract", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-clean-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   const logDir = join(runDir, "steps", "quality.tests", "attempt-001");
   mkdirSync(logDir, { recursive: true });
   writeFileSync(join(logDir, "output.log"), "old output\n");
-  appendRunEvent(run, "run.finished", { status: "PASS" });
   saveRun(run);
-  const statePath = join(runDir, "state.json");
-  const state = JSON.parse(readFileSync(statePath, "utf-8"));
-  state.updatedAt = "2020-01-01T00:00:00.000Z";
-  writeFileSync(statePath, JSON.stringify(state));
+  appendRunEvent(run, "run.finished", { status: "PASS" });
+  backdate(root, runDir);
 
   const result = cleanLogs(ctx, "PROJ-1", "1d", false);
   expect(result.files).toBe(1);
   expect(existsSync(join(logDir, "output.log"))).toBe(false);
   expect(existsSync(join(logDir, "output.log.gz"))).toBe(true);
-  expect(readFileSync(join(runDir, "events.jsonl"), "utf-8")).toContain("run.finished");
+  expect(readStoredEvents(runDir).map((event) => event.type)).toContain("run.finished");
 
-  const failedDir = resolveRunDir("quality", "PROJ-1", undefined, false, ctx);
+  const failedDir = runDirFor("quality", "PROJ-1", false, ctx);
   const failedRun = runFor(root, "PROJ-1", failedDir);
   failedRun.status = "FAIL";
   failedRun.steps[0]!.status = "failed";
@@ -556,10 +558,7 @@ test("persisted format: validates the contract", () => {
   mkdirSync(failedLogDir, { recursive: true });
   writeFileSync(join(failedLogDir, "output.log"), "keep this diagnostic\n");
   saveRun(failedRun);
-  const failedStatePath = join(failedDir, "state.json");
-  const failedState = JSON.parse(readFileSync(failedStatePath, "utf-8"));
-  failedState.updatedAt = "2020-01-01T00:00:00.000Z";
-  writeFileSync(failedStatePath, JSON.stringify(failedState));
+  backdate(root, failedDir);
 
   cleanLogs(ctx, "PROJ-1", "1d", true);
   expect(existsSync(join(failedLogDir, "output.log"))).toBe(true);
@@ -568,7 +567,7 @@ test("persisted format: validates the contract", () => {
 test("persisted format: validates the contract", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-log-traversal-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("feature", "PROJ-1", undefined, false, ctx);
+  const runDir = runDirFor("feature", "PROJ-1", false, ctx);
   const run = runFor(root, "PROJ-1", runDir);
   const secret = join(root, "secret.txt");
   writeFileSync(secret, "must not be read\n");
@@ -590,17 +589,14 @@ test("persisted format: validates the contract", () => {
 test("persisted format: validates the contract", () => {
   const root = mkdtempSync(join("/tmp", "pipeline-state-clean-global-"));
   const ctx = contextFor(root);
-  const runDir = resolveRunDir("quality", undefined, undefined, false, ctx);
+  const runDir = runDirFor("quality", undefined, false, ctx);
   const run = runFor(root, "NO-TICKET", runDir);
   run.ticket = undefined;
   const logDir = join(runDir, "steps", "quality.tests", "attempt-001");
   mkdirSync(logDir, { recursive: true });
   writeFileSync(join(logDir, "output.log"), "old global output\n");
   saveRun(run);
-  const statePath = join(runDir, "state.json");
-  const state = JSON.parse(readFileSync(statePath, "utf-8"));
-  state.updatedAt = "2020-01-01T00:00:00.000Z";
-  writeFileSync(statePath, JSON.stringify(state));
+  backdate(root, runDir);
 
   const result = cleanLogs(ctx, undefined, "1d", false);
   expect(result).toEqual({ runs: 1, files: 1 });
@@ -619,35 +615,32 @@ test("persisted format: a snapshot written before cost_unaccounted existed still
   .add(actionStep({ id: "b", name: "b", run: () => {}, describe: "b", rerunOnResume: true }))
   .build();`,
   );
-  const runDir = resolveRunDir("p", "PROJ-9", undefined, true, ctx);
+  const runDir = runDirFor("p", "PROJ-9", true, ctx);
   // Hand-written snapshot from a release that had no run-level accounting
   // fields: the ONLY evidence of the unpriced attempt is the step's own
   // `cost_unknown` over figures that prove consumption. Run-level uncertainty is
   // a projection of the attempts, so the absent field must not read as
   // "accounted for".
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: basename(runDir),
-      name: "p",
-      ticket: "PROJ-9",
-      pipeline: "p",
-      pipeline_path: relative(root, pipelinePath),
-      status: "RUNNING",
-      max_cost_usd: 5,
-      steps: [
-        {
-          id: "a",
-          status: "done",
-          retries: 0,
-          control: { duration_ms: 1, total_cost_usd: 1, cost_unknown: true },
-          usage: { input_tokens: 1000, output_tokens: 100 },
-        },
-        { id: "b", status: "pending", retries: 0 },
-      ],
-    }),
-  );
+  writeSnapshot(root, runDir, {
+    schemaVersion: 2,
+    runId: basename(runDir),
+    name: "p",
+    ticket: "PROJ-9",
+    pipeline: "p",
+    pipeline_path: relative(root, pipelinePath),
+    status: "RUNNING",
+    max_cost_usd: 5,
+    steps: [
+      {
+        id: "a",
+        status: "done",
+        retries: 0,
+        control: { duration_ms: 1, total_cost_usd: 1, cost_unknown: true },
+        usage: { input_tokens: 1000, output_tokens: 100 },
+      },
+      { id: "b", status: "pending", retries: 0 },
+    ],
+  });
 
   const { run } = await loadOrCreateRun({
     pipelinePath,
@@ -691,25 +684,22 @@ test("persisted format: a snapshot that still carries a step's last_command open
   .add(actionStep({ id: "b", name: "b", run: () => {}, describe: "b", rerunOnResume: true }))
   .build();`,
   );
-  const runDir = resolveRunDir("p", "PROJ-11", undefined, true, ctx);
+  const runDir = runDirFor("p", "PROJ-11", true, ctx);
   // Older releases kept the last rendered prompt of a step in the snapshot; the
   // field is gone, and such a run must still resume.
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: basename(runDir),
-      name: "p",
-      ticket: "PROJ-11",
-      pipeline: "p",
-      pipeline_path: relative(root, pipelinePath),
-      status: "RUNNING",
-      steps: [
-        { id: "a", status: "done", retries: 0, last_command: "the whole prompt of a" },
-        { id: "b", status: "pending", retries: 0 },
-      ],
-    }),
-  );
+  writeSnapshot(root, runDir, {
+    schemaVersion: 2,
+    runId: basename(runDir),
+    name: "p",
+    ticket: "PROJ-11",
+    pipeline: "p",
+    pipeline_path: relative(root, pipelinePath),
+    status: "RUNNING",
+    steps: [
+      { id: "a", status: "done", retries: 0, last_command: "the whole prompt of a" },
+      { id: "b", status: "pending", retries: 0 },
+    ],
+  });
 
   const { run, resumed } = await loadOrCreateRun({
     pipelinePath,
@@ -731,7 +721,7 @@ test("persisted format: a snapshot that still carries a step's last_command open
   };
   await executeRunSteps(run, { resuming: true }, deps, ctx);
 
-  const saved = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const saved = readRunJson(runDir);
   expect(saved.steps.map((step: { status: string }) => step.status)).toEqual(["done", "done"]);
   expect(saved.steps[0].last_command).toBeUndefined();
 }, 20_000);
@@ -748,29 +738,26 @@ test("persisted format: a minimal step flagged cost_unknown with nothing measure
   .add(actionStep({ id: "b", name: "b", run: () => {}, describe: "b", rerunOnResume: true }))
   .build();`,
   );
-  const runDir = resolveRunDir("p", "PROJ-10", undefined, true, ctx);
+  const runDir = runDirFor("p", "PROJ-10", true, ctx);
   // The other minimal shape: an attempt that died before reporting anything. Its
   // control carries `cost_unknown` — the closure rule's precaution, which keeps
   // the total a lower bound — but no tokens and no amount were ever measured, so
   // it is no proof that the ceiling became unenforceable. Stopping here would
   // freeze a resumed run on a transport failure from a previous generation.
-  writeFileSync(
-    join(runDir, "state.json"),
-    JSON.stringify({
-      schemaVersion: 2,
-      runId: basename(runDir),
-      name: "p",
-      ticket: "PROJ-10",
-      pipeline: "p",
-      pipeline_path: relative(root, pipelinePath),
-      status: "RUNNING",
-      max_cost_usd: 5,
-      steps: [
-        { id: "a", status: "failed", retries: 0, control: { duration_ms: 60_000, cost_unknown: true } },
-        { id: "b", status: "pending", retries: 0 },
-      ],
-    }),
-  );
+  writeSnapshot(root, runDir, {
+    schemaVersion: 2,
+    runId: basename(runDir),
+    name: "p",
+    ticket: "PROJ-10",
+    pipeline: "p",
+    pipeline_path: relative(root, pipelinePath),
+    status: "RUNNING",
+    max_cost_usd: 5,
+    steps: [
+      { id: "a", status: "failed", retries: 0, control: { duration_ms: 60_000, cost_unknown: true } },
+      { id: "b", status: "pending", retries: 0 },
+    ],
+  });
 
   const { run } = await loadOrCreateRun({
     pipelinePath,

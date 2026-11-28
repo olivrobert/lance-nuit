@@ -126,7 +126,7 @@ export function remainingWork<S extends { readonly status: StepStatus }>(run: {
 }
 
 /**
- * Single resume policy. `resolveRunDir` uses it to decide, and discarded-resume
+ * Single resume policy. `resolveRunSelection` uses it to decide, and discarded-resume
  * notices use it to explain why.
  *
  * A manually interrupted run (SIGINT/SIGTERM → ABORTED) resumes by default:

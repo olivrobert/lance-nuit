@@ -6,7 +6,7 @@
 // single `process.exit` stays in `runner.ts`.
 
 import { dirname } from "node:path";
-import { startLiveFeed } from "./feed.js";
+import { markLiveFeedFinished, startLiveFeed } from "./feed.js";
 import { enforceCleanTree } from "../boot/gitguard.js";
 import { recordRunOrigin } from "../env/run-origin.js";
 import { RUNNER_STEP_ENV } from "../../shared/env/runner-env.js";
@@ -96,7 +96,7 @@ export async function prepareRun(ready: ReadyRun, onRunCreated: (run: RunView) =
   // before any run directory exists, so it can only predict the resume.
   //
   // A resumable `latest` held by another runner (a worktree sharing `runs/` with
-  // the main clone) does not create a new run: `resolveRunDir` fails with the
+  // the main clone) does not create a new run: `resolveRunSelection` fails with the
   // holder and the options. It still counts as resuming here, so the guard does
   // not replace that diagnosis with a dirty-tree refusal.
   const resumesExisting =
@@ -245,6 +245,7 @@ export function reportRun(
   abort: Pick<AbortScope, "isAbortRequested" | "requestedSignal">,
 ): number {
   finalizeRun(run, outcome);
+  markLiveFeedFinished(run.status);
   const statsPath = emitRunStats(run, { context });
   consoleReport(run, outcome, {
     statsPath,

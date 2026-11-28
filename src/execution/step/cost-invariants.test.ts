@@ -6,10 +6,11 @@
 // equality below states an accounting rule, not a rounding accident.
 
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { builtinRegistries } from "../../../tests/builtin-registries.ts";
+import { readRunState } from "../../../tests/runs-db.ts";
 import type { AgentBackend, AgentBackendFactory, AgentSession } from "../../contracts/backends.ts";
 import { AgentBackendRegistry } from "../../contracts/backends.ts";
 import type { StepResult } from "../runners.ts";
@@ -32,8 +33,8 @@ import {
   runSpend,
 } from "../../run/record/cost-accounting.ts";
 import { readRunEvents } from "../../run/record/run-journal.ts";
+import { saveRun } from "../../run/record/run-repository.ts";
 import { closeAttempt } from "../../run/record/attempt-closure.ts";
-import { readRunSnapshot } from "../../run/record/run-snapshot.ts";
 import { makeRunStep, type StepStateInput } from "../../run/record/run-step.ts";
 import { abortRun, finalizeRun, reportLiveCost } from "../../run/record/run-transitions.ts";
 import { createAbortScope } from "../abort.ts";
@@ -53,9 +54,12 @@ function warnings(): string[] {
   return stderr.mock.calls.map((call) => String(call[0])).filter((line) => line.includes("Cost not computable"));
 }
 
+/** A run recorded as the runner opens it, so every gate can journal against it. */
 function makeRun(steps: RunStep[], maxCost?: number): Run {
   const dir = mkdtempSync(join(tmpdir(), "cost-invariants-"));
-  return { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: dir, max_cost_usd: maxCost, steps };
+  const run: Run = { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: dir, max_cost_usd: maxCost, steps };
+  saveRun(run);
+  return run;
 }
 
 function bashStep(id: string, def: Partial<PipelineStep> = {}, state: StepStateInput = {}): RunStep {
@@ -180,7 +184,7 @@ test("a signal closes the killed attempt on the step total, not on the ledger, a
   expect(buildRunReport(run, outcome).budget?.spent).toBe(0.625);
   // The next generation seeds from the step totals, so the estimate is counted.
   expect(runSpend(run).usd).toBe(0.625);
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))?.total_control?.total_cost_usd).toBe(0.625);
+  expect(readRunState(run.run_dir)?.total_control?.total_cost_usd).toBe(0.625);
 });
 
 test("a composed child is charged to the parent ledger and the node total by the same difference", () => {
@@ -340,7 +344,7 @@ test("a live guard kill records both stops after the attempt's closure, in one o
   expect(eventsOf(run, "run.budget.exceeded")[0]).toMatchObject({ stepId: "a", cumulativeUsd: 0.125, estimated: true });
   expect(warnings()).toHaveLength(1);
   // The snapshot carries the closure and both latches.
-  expect(readRunSnapshot(join(run.run_dir, "state.json"))).toMatchObject({
+  expect(readRunState(run.run_dir)).toMatchObject({
     budget_exceeded: true,
     cost_unaccounted: true,
     steps: [
@@ -381,7 +385,7 @@ test("an attempt is numbered past the holes of its step and persisted before it 
     budget: { cumulative: 0 },
     spawn: { session: { provider: "claude", id: "s-1", resumable: true } },
     executeStep: async () => {
-      persistedBeforeSpawn = readRunSnapshot(join(run.run_dir, "state.json"))?.steps[0];
+      persistedBeforeSpawn = readRunState(run.run_dir)?.steps[0];
       return { output: "", ok: true, stats: { duration_ms: 1 } } as StepResult;
     },
   });
@@ -988,12 +992,17 @@ test("a settlement that cannot save still gives the allowance back", async () =>
       context: buildPipelineContext({ cwd: process.cwd() }),
       budget,
       executeStep: async () => {
-        rmSync(run.run_dir, { recursive: true });
-        writeFileSync(run.run_dir, "");
+        run.stateStore = {
+          load: () => null,
+          loadLatest: () => null,
+          save: () => {
+            throw new Error("runs database unavailable");
+          },
+        };
         return { output: "", ok: true, stats: { duration_ms: 1, total_cost_usd: 1 } } as StepResult;
       },
     }),
-  ).rejects.toThrow();
+  ).rejects.toThrow("runs database unavailable");
 
   expect(held(budget)).toBe(0);
 });

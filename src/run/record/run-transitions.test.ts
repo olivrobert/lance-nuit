@@ -1,24 +1,25 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readRunJson, readRunState } from "../../../tests/runs-db.ts";
+import { ConsoleRunReporter } from "../../entry/output/console-reporter.js";
+import { buildRunReport } from "../../entry/output/run-report.js";
 import type { RunJournalEvent } from "../journal.js";
 import type { PersistedRun } from "../persisted.js";
 import type { RunEventStore, RunStateStore } from "../storage-ports.js";
+import { openAttempt } from "./attempt-lifecycle.js";
 import type { Run, RunStep } from "./run.js";
-import { ConsoleRunReporter } from "../../entry/output/console-reporter.js";
-import { buildRunReport } from "../../entry/output/run-report.js";
 import { readRunEvents } from "./run-journal.js";
 import { makeRunStep } from "./run-step.js";
-import { openAttempt } from "./attempt-lifecycle.js";
 import {
   abortRun,
   absorbStepFailure,
   clearLiveCost,
   finalizeRun,
+  type RunOutcome,
   recordStepVerdict,
   reportLiveCost,
-  type RunOutcome,
   stopRun,
   updateStep,
 } from "./run-transitions.js";
@@ -47,7 +48,7 @@ test("report: validates the integration contract", () => {
     ],
   };
   finalizeRun(run);
-  const saved = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const saved = readRunJson(runDir);
   expect(saved).toMatchObject({
     total_control: { duration_ms: 100, total_cost_usd: 0.3 },
     total_usage: { output_tokens: 42 },
@@ -65,7 +66,7 @@ test("report: validates the integration contract", () => {
   ).report(buildRunReport(run, outcome, { statsPath: "/tmp/run-stats.json" }));
   expect(output).toContain("✓ SUCCESS · p");
   expect(output).toContain("1 completed");
-  expect(output).toContain("stats   /tmp/run-stats.json");
+  expect(output).toContain("stats  /tmp/run-stats.json");
 });
 
 function reportOf(failKind: "verdict" | "technical"): string {
@@ -133,7 +134,7 @@ test("report: validates the integration contract", () => {
   updateStep(run, step, "failed", "AC-4 is not satisfied");
 
   finalizeRun(run, { failed: true, stopped: false, budgetExceeded: false });
-  const saved = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const saved = readRunJson(runDir);
   expect(saved.outcome.reason).toBe("AC-4 is not satisfied");
   expect(Date.parse(saved.outcome.at)).toBeGreaterThan(0);
 });
@@ -156,7 +157,7 @@ test("report: fail_cause reaches the journal, then the run outcome through final
   expect(changed.at(-1)).toMatchObject({ stepId: "deploy", status: "failed", failCause: "blocked" });
 
   finalizeRun(run, { failed: true, stopped: false, budgetExceeded: false });
-  const saved = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const saved = readRunJson(runDir);
   expect(saved.outcome.failCause).toBe("blocked");
   expect(saved.steps[0].fail_cause).toBe("blocked");
 
@@ -192,7 +193,7 @@ test("report: a run STOPPED by a block keeps the cause, the kind and the stop", 
 
   finalizeRun(run, { failed: false, stopped: true, budgetExceeded: false });
 
-  const saved = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const saved = readRunJson(runDir);
   expect(saved.status).toBe("STOPPED");
   // Finalization rebuilds the outcome. Dropping these three here made the blocked
   // path the one case where `outcome.failCause` was never written — and left a
@@ -327,7 +328,7 @@ function finalizedStop(overrides: Partial<RunOutcome>): {
 
     ...overrides,
   });
-  const saved = JSON.parse(readFileSync(join(runDir, "state.json"), "utf-8"));
+  const saved = readRunJson(runDir);
   const finished = readRunEvents(runDir).filter((event) => event.type === "run.finished");
   expect(finished).toHaveLength(1);
   return { outcome: saved.outcome, finished: finished[0] as unknown as Record<string, unknown> };
@@ -392,7 +393,9 @@ function twoStepRun(prefix: string): Run {
 }
 
 function snapshotOf(run: Run): string {
-  return readFileSync(join(run.run_dir, "state.json"), "utf-8");
+  const state = readRunState(run.run_dir);
+  if (!state) throw new Error(`no snapshot for ${run.run_dir}`);
+  return JSON.stringify(state);
 }
 
 test("recordStepVerdict: set on failure, cleared on success and by the next attempt", () => {
