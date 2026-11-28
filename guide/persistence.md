@@ -551,6 +551,7 @@ kept and read on what it still says.
 | `run.unmetered.authorized` | a human authorized unpriceable spend with `--allow-unmetered` |
 | `step.skipped` | admission skipped a step, or this invocation's selection left it out (reason `operator selection`); carries `reason`, and `freshness: "fresh"` when the step's stamp decided (reason `up to date`) |
 | `step.source.unavailable` | a source the step declares as input could not be read: its stamp is stale and the step runs, or a pass that settled is stamped `null` for it (see [external sources](dsl.md#external-sources)) |
+| `step.stale` | a stamped step's stamp no longer vouches for its outputs, whether it then runs or stops on `onStale`; carries `reason`, the first rule it fails (see [why it is stale](dsl.md#input-freshness)) |
 | `step.status.changed` | a step changes status |
 | `step.attempt.started` | an attempt opens |
 | `step.attempt.finished` | an attempt closes (payload table above) |

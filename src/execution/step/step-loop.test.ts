@@ -1595,7 +1595,8 @@ test("onStale stop: a stale step with a stamp stops the run for a decision witho
 
   expect(calls.exec).toBe(0);
   expect(outcome.stopped).toBe(true);
-  const detail = "inputs of spec changed since it succeeded: --start-at spec to run it again";
+  const detail =
+    "spec is stale (input artifacts/ticket.md changed since it succeeded): --start-at spec to run it again";
   expect(run.outcome?.stop).toEqual({ kind: "needs-decision", detail });
   expect(run.steps[0]!.status).toBe("done");
   expect(run.steps[1]!.status).toBe("pending");

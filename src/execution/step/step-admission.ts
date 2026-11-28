@@ -19,17 +19,20 @@ import {
   type RunBudget,
   forkPending,
   recordSkip,
+  recordStale,
   recordUnavailableSource,
   stopRun,
   updateStep,
   stepLogDir,
 } from "../../run/index.js";
 import {
+  describeStale,
   type Fingerprint,
   type Freshness,
   pendingRejection,
   readInputs,
   sourceKey,
+  type StaleReason,
   stampKey,
   stepFreshness,
   type UnavailableSource,
@@ -194,6 +197,17 @@ function reportUnavailableSources(
       message: `${step.def.name} — source "${source}" unavailable, inputs stale, ${then}: ${reason}`,
     });
   }
+}
+
+/** Why the step's stamp no longer holds, journaled whatever follows. The console
+ *  says it only when the step runs: a stop prints it in its own line, and an
+ *  unreadable source was just reported with its error. */
+function reportStale(input: AdmitStepInput, reason: StaleReason, then: "running" | "stopping"): void {
+  const { run, step } = input;
+  const why = describeStale(reason);
+  recordStale(run, step, why);
+  if (then === "stopping" || reason.kind === "source-unavailable") return;
+  input.output.emit({ type: "runner.message", level: "info", message: `↻ ${step.def.name} — stale, running: ${why}` });
 }
 
 /** The ignored sources as this step finds them, reusing what its own freshness
@@ -362,17 +376,21 @@ async function admit(input: AdmitStepInput): Promise<StepAdmission> {
       return { kind: "failed", reason };
     }
     const forced = forkPending(run) && run.startAt === step.id;
-    const stopOnStale = freshness.value === "stale" && step.def.on_stale === "stop" && !rejected && !forced;
-    reportUnavailableSources(input, freshness.unavailable, stopOnStale ? "stopping" : "running");
     if (freshness.value === "fresh" && !rejected && !forced) {
       return applyInputDecision(run, step, input.output, "skip", SKIP_UP_TO_DATE, freshness.value);
     }
-    if (stopOnStale) {
-      const detail = `inputs of ${step.id} changed since it succeeded: --start-at ${step.id} to run it again`;
-      return applyInputDecision(run, step, input.output, "stop", detail, undefined, {
-        kind: "needs-decision",
-        detail,
-      });
+    if (freshness.value === "stale") {
+      const stopOnStale = step.def.on_stale === "stop" && !rejected && !forced;
+      const then = stopOnStale ? "stopping" : "running";
+      reportUnavailableSources(input, freshness.unavailable, then);
+      reportStale(input, freshness.reason, then);
+      if (stopOnStale) {
+        const detail = `${step.id} is stale (${describeStale(freshness.reason)}): --start-at ${step.id} to run it again`;
+        return applyInputDecision(run, step, input.output, "stop", detail, undefined, {
+          kind: "needs-decision",
+          detail,
+        });
+      }
     }
   }
 

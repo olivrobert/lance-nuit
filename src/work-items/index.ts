@@ -17,6 +17,7 @@ export {
   pendingRejection,
   readDecision,
   readDecisionIn,
+  describeStale,
   readInputs,
   readLock,
   readSource,
@@ -35,6 +36,7 @@ export type {
   Freshness,
   IgnoredAdvance,
   RecordedApproval,
+  StaleReason,
   StepStamp,
   UnavailableSource,
 } from "./store/index.js";

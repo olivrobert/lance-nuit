@@ -80,6 +80,7 @@ export {
   recordChildStarted,
   recordDecision,
   recordSkip,
+  recordStale,
   recordStepVerdict,
   reportLiveCost,
   recordUnavailableSource,

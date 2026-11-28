@@ -538,10 +538,18 @@ The rules:
   for its outputs: when the producer has a stamp and its inputs have not moved,
   the output hashes in that stamp are updated, provided every output still
   exists and passes its parser; otherwise the producer runs again.
+- **Why it is stale.** The first of the rules above that the stamp fails, in
+  that order, is the reason: `its declared inputs changed`, `its declared outputs changed`,
+  `source "<name>" cannot be read`, `source "<name>" could not be read when it
+  succeeded`, `input <key> changed since it succeeded`, `output <key> was
+  modified since it succeeded` or `output <key> was removed since it succeeded`,
+  where `<key>` is the lock key (`artifacts/plan.md`, `source:tree`). It is
+  journaled as `step.stale` (`stepId`, `reason`) and printed as
+  `↻ <step> — stale, running: <reason>` when the step runs.
 - **`onStale: "stop"`.** A step whose stamp exists but no longer matches stops
   the run instead of running: `STOPPED`, stop kind `needs-decision`, detail
-  `inputs of <step> changed since it succeeded: --start-at <step> to run it
-  again`, nothing spawned, the stamp kept. Declare it on a costly step that must
+  `<step> is stale (<reason>): --start-at <step> to run it again`, nothing
+  spawned, the stamp kept. Declare it on a costly step that must
   not be paid again unattended, such as an implementation whose ticket or plan
   moved. A step with no stamp yet runs, and so does the target of a
   `--start-at` fork or a step reworking a pending rejection. An unreadable

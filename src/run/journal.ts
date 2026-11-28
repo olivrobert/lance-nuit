@@ -77,6 +77,9 @@ export type RunJournalKnownEvent =
   /** A source the step declares as input could not be read: its freshness is
    *  unknown, so the step runs. */
   | (JournalBase & { type: "step.source.unavailable"; stepId: string; source: string; reason: string })
+  /** A stamped step's stamp no longer vouches for its outputs: the first rule it
+   *  fails, whether the step then runs or stops on `on_stale`. */
+  | (JournalBase & { type: "step.stale"; stepId: string; reason: string })
   | (JournalBase & {
       type: "step.status.changed";
       stepId: string;

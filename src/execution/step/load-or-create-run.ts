@@ -20,7 +20,7 @@ import {
   type RunScope,
   type StrictSnapshotRead,
 } from "../../run/index.js";
-import { stampKey, stepFreshness } from "../../work-items/index.js";
+import { describeStale, stampKey, stepFreshness } from "../../work-items/index.js";
 
 export interface LoadOrCreateRunOptions extends RunScope {
   pipelinePath: string;
@@ -83,7 +83,7 @@ export async function checkForkSource(
     if (!isStamped(step, sourceStepId) || !ctx.paths.workItemDir) continue;
     const freshness = await stepFreshness(ctx, step, stampKey(step.id, lot), { artifactsOnly: true });
     if (freshness.value === "stale") {
-      problems.push(`step "${step.id}" is stale: its artifacts changed since it succeeded`);
+      problems.push(`step "${step.id}" is stale: ${describeStale(freshness.reason)}`);
     } else if (freshness.value === "none" && status === "done" && step.blocking !== false) {
       problems.push(`step "${step.id}" is done but has no stamp in the freshness lock`);
     } else if (freshness.value === "none" && status === "skipped" && (step.inputs?.length ?? 0) === 0) {

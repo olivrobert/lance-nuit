@@ -295,7 +295,7 @@ test("fork pre-check: every offending step before the start is listed, and nothi
   updateStep(fixture.source, b, "done");
   releaseRunDir(fixture.dir);
   expect(await checkForkSource(def, source(), "c", fixture.ctx)).toEqual([
-    'step "a" is stale: its artifacts changed since it succeeded',
+    'step "a" is stale: output artifacts/a.txt was modified since it succeeded',
     'step "b" is done but has no stamp in the freshness lock',
   ]);
 });

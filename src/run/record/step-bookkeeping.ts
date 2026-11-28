@@ -2,15 +2,15 @@
 // The named writes of an execution that are neither a transition
 // (`run-transitions.ts`), the end of an attempt (`attempt-lifecycle.ts`) nor a
 // child reference (`child-transitions.ts`): the retry quotas of a step, the
-// session it continues, a source it could not read, a step admission skipped or
-// found unfinished outputs for, and a human decision the run journals. The step
-// layer and the entry point call them instead of writing a field and saving the
-// run by hand.
+// session it continues, a source it could not read, a stamp found stale, a step
+// admission skipped or found unfinished outputs for, and a human decision the
+// run journals. The step layer and the entry point call them instead of writing
+// a field and saving the run by hand.
 //
 // Each operation writes its field, the journal event that already recorded the
-// fact if there is one, then the snapshot. Three write no snapshot, because the
-// snapshot carries nothing they change: an unavailable source, a skip and
-// unfinished outputs (journal only: the skip's status goes through `updateStep`).
+// fact if there is one, then the snapshot. Four write no snapshot, because the
+// snapshot carries nothing they change: an unavailable source, a stale stamp, a
+// skip and unfinished outputs (journal only: the skip's status goes through `updateStep`).
 
 import type { AgentSession } from "../../contracts/backends.js";
 import type { RunStepView, RunView } from "../run.js";
@@ -82,6 +82,12 @@ export function recordUnavailableSource(
     source: unavailable.source,
     reason: unavailable.reason,
   });
+}
+
+/** Why a stamped step's stamp no longer vouches for its outputs, whether the
+ *  step then runs or stops on `on_stale`. */
+export function recordStale(run: RunView, step: RunStepView, reason: string): void {
+  appendRunEvent(run, "step.stale", { stepId: step.id, reason });
 }
 
 /** Why admission skipped a step. Journaled before the status it settles the

@@ -140,6 +140,12 @@ const EVENT_SCHEMAS = {
     source: z.string(),
     reason: z.string(),
   }),
+  "step.stale": z.looseObject({
+    ...base,
+    type: z.literal("step.stale"),
+    stepId,
+    reason: z.string(),
+  }),
   "step.status.changed": z.looseObject({
     ...base,
     type: z.literal("step.status.changed"),

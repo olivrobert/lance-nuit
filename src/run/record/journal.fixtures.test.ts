@@ -25,6 +25,7 @@ const FIXTURE_TYPES = [
   "run.forked",
   "step.skipped",
   "step.source.unavailable",
+  "step.stale",
   "step.status.changed",
   "step.attempt.started",
   "step.attempt.finished",

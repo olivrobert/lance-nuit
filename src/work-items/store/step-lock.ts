@@ -56,12 +56,44 @@ export interface UnavailableSource {
   reason: string;
 }
 
-export interface Freshness {
-  value: "none" | "fresh" | "stale";
+/** The first rule of the decision a stamp no longer meets, in the order the
+ *  decision checks them. `key` is a lock key (`artifacts/…`, `source:…`). */
+export type StaleReason =
+  | { kind: "inputs-redeclared" }
+  | { kind: "outputs-redeclared" }
+  | { kind: "source-unavailable"; source: string }
+  | { kind: "source-unrecorded"; source: string }
+  | { kind: "input-changed"; key: string }
+  | { kind: "output-changed"; key: string }
+  | { kind: "output-missing"; key: string };
+
+interface FreshnessReading {
   /** The readings of the declared inputs this answer was made on, which the pass
    *  records instead of hashing its artifact inputs again. */
   inputs: Record<string, Fingerprint>;
   unavailable: UnavailableSource[];
+}
+
+export type Freshness = FreshnessReading & ({ value: "none" | "fresh" } | { value: "stale"; reason: StaleReason });
+
+/** What the operator reads of a stale stamp. */
+export function describeStale(reason: StaleReason): string {
+  switch (reason.kind) {
+    case "inputs-redeclared":
+      return "its declared inputs changed";
+    case "outputs-redeclared":
+      return "its declared outputs changed";
+    case "source-unavailable":
+      return `source "${reason.source}" cannot be read`;
+    case "source-unrecorded":
+      return `source "${reason.source}" could not be read when it succeeded`;
+    case "input-changed":
+      return `input ${reason.key} changed since it succeeded`;
+    case "output-changed":
+      return `output ${reason.key} was modified since it succeeded`;
+    case "output-missing":
+      return `output ${reason.key} was removed since it succeeded`;
+  }
 }
 
 /** A consumer's recorded source that moves with the step it ignores. */
@@ -230,25 +262,41 @@ export async function stepFreshness(
   const lock = readLock(workItemDirOf(ctx));
   const declared = (step.sources ?? []).filter((input) => !(opts.artifactsOnly && isSource(input)));
   const { fingerprints: inputs, unavailable } = await readInputs(ctx, declared);
-  const answer = (value: Freshness["value"]): Freshness => ({ value, inputs, unavailable });
+  const fresh = (value: "none" | "fresh"): Freshness => ({ value, inputs, unavailable });
+  const stale = (reason: StaleReason): Freshness => ({ value: "stale", reason, inputs, unavailable });
   const stamp = lock.steps[key];
-  if (!stamp) return answer("none");
+  if (!stamp) return fresh("none");
 
   const outputs = step.outputs ?? [];
-  if (!inputsHold(stamp, declared, inputs, opts.artifactsOnly)) return answer("stale");
+  const recordedInputs = Object.keys(stamp.inputs).filter(
+    (name) => !(opts.artifactsOnly && name.startsWith(SOURCE_KEY_PREFIX)),
+  );
+  if (!sameKeys(recordedInputs, Object.keys(inputs))) return stale({ kind: "inputs-redeclared" });
   if (
     !sameKeys(
       Object.keys(stamp.outputs),
       outputs.map((output) => artifactKey(output.name)),
     )
   ) {
-    return answer("stale");
+    return stale({ kind: "outputs-redeclared" });
+  }
+  for (const input of declared.filter(isSource)) {
+    const name = inputKey(input);
+    if (inputs[name] === null) return stale({ kind: "source-unavailable", source: input.name });
+    if (stamp.inputs[name] === null) return stale({ kind: "source-unrecorded", source: input.name });
+  }
+  // A source enters as an artifact does: its nulls were settled above.
+  for (const input of declared) {
+    const name = inputKey(input);
+    if (inputs[name] !== stamp.inputs[name]) return stale({ kind: "input-changed", key: name });
   }
   for (const output of outputs) {
+    const name = artifactKey(output.name);
     const raw = await ctx.artifacts.readText(ref(ctx, output.name));
-    if (raw === undefined || sha256Text(raw) !== stamp.outputs[artifactKey(output.name)]) return answer("stale");
+    if (raw === undefined) return stale({ kind: "output-missing", key: name });
+    if (sha256Text(raw) !== stamp.outputs[name]) return stale({ kind: "output-changed", key: name });
   }
-  return answer("fresh");
+  return fresh("fresh");
 }
 
 function waitMs(ms: number): void {

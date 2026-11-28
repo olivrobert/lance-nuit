@@ -11,6 +11,7 @@ import { sha256Text } from "./hash.js";
 import {
   clearStamp,
   commitPass,
+  describeStale,
   readInputs,
   readLock,
   restampOutputs,
@@ -66,10 +67,14 @@ test("freshness 1 (L7): no stamp under the key is none, with the readings of the
 test("freshness 2 (L7): a stamp over other input or output keys is stale", async () => {
   const { ctx } = lockContext({ "ticket.md": "t", "plan.md": "p" });
   await stampNow(ctx, step);
-  expect((await stepFreshness(ctx, { ...step, sources: [ticket, textArtifact("ac.md")] }, "plan")).value).toBe("stale");
-  expect((await stepFreshness(ctx, { ...step, outputs: [plan, textArtifact("audit.md")] }, "plan")).value).toBe(
-    "stale",
-  );
+  expect(await stepFreshness(ctx, { ...step, sources: [ticket, textArtifact("ac.md")] }, "plan")).toMatchObject({
+    value: "stale",
+    reason: { kind: "inputs-redeclared" },
+  });
+  expect(await stepFreshness(ctx, { ...step, outputs: [plan, textArtifact("audit.md")] }, "plan")).toMatchObject({
+    value: "stale",
+    reason: { kind: "outputs-redeclared" },
+  });
 });
 
 test("freshness 3 (L7): a source failing now, or recorded null, is stale with unavailable", async () => {
@@ -77,12 +82,16 @@ test("freshness 3 (L7): a source failing now, or recorded null, is stale with un
   const failing = { id: "s", sources: [source("tree", { command: "exit 3" })], outputs: [plan] };
   commitPass(ctx, "s", stamp({ "source:tree": sha256Text("x") }, { "artifacts/plan.md": sha256Text("p") }), []);
   const now = await stepFreshness(ctx, failing, "s");
-  expect(now.value).toBe("stale");
+  expect(now).toMatchObject({ value: "stale", reason: { kind: "source-unavailable", source: "tree" } });
   expect(now.unavailable).toEqual([{ source: "tree", reason: expect.stringContaining("tree") }]);
 
   const steady = { id: "s", sources: [source("tree", { command: "echo ok" })], outputs: [plan] };
   commitPass(ctx, "s", stamp({ "source:tree": null }, { "artifacts/plan.md": sha256Text("p") }), []);
-  expect(await stepFreshness(ctx, steady, "s")).toMatchObject({ value: "stale", unavailable: [] });
+  expect(await stepFreshness(ctx, steady, "s")).toMatchObject({
+    value: "stale",
+    reason: { kind: "source-unrecorded", source: "tree" },
+    unavailable: [],
+  });
 });
 
 test("freshness 4 (L7): an artifact input that changed is stale; absent then and now is unchanged", async () => {
@@ -90,14 +99,20 @@ test("freshness 4 (L7): an artifact input that changed is stale; absent then and
   await stampNow(ctx, step);
   expect((await stepFreshness(ctx, step, "plan")).value).toBe("fresh");
   values.set("ticket.md", "appeared");
-  expect((await stepFreshness(ctx, step, "plan")).value).toBe("stale");
+  expect(await stepFreshness(ctx, step, "plan")).toMatchObject({
+    value: "stale",
+    reason: { kind: "input-changed", key: "artifacts/ticket.md" },
+  });
 });
 
 test("freshness 4 (L7): a source whose stdout changed is stale, as an artifact would be", async () => {
   const { ctx } = lockContext({ "plan.md": "p" });
   const tree = { id: "s", sources: [source("tree", { command: "echo now" })], outputs: [plan] };
   commitPass(ctx, "s", stamp({ "source:tree": sha256Text("then\n") }, { "artifacts/plan.md": sha256Text("p") }), []);
-  expect((await stepFreshness(ctx, tree, "s")).value).toBe("stale");
+  expect(await stepFreshness(ctx, tree, "s")).toMatchObject({
+    value: "stale",
+    reason: { kind: "input-changed", key: "source:tree" },
+  });
   commitPass(ctx, "s", stamp({ "source:tree": sha256Text("now\n") }, { "artifacts/plan.md": sha256Text("p") }), []);
   expect((await stepFreshness(ctx, tree, "s")).value).toBe("fresh");
 });
@@ -106,9 +121,15 @@ test("freshness 5 (L7): an output absent or rewritten is stale", async () => {
   const { values, ctx } = lockContext({ "ticket.md": "t", "plan.md": "p" });
   await stampNow(ctx, step);
   values.set("plan.md", "edited");
-  expect((await stepFreshness(ctx, step, "plan")).value).toBe("stale");
+  expect(await stepFreshness(ctx, step, "plan")).toMatchObject({
+    value: "stale",
+    reason: { kind: "output-changed", key: "artifacts/plan.md" },
+  });
   values.delete("plan.md");
-  expect((await stepFreshness(ctx, step, "plan")).value).toBe("stale");
+  expect(await stepFreshness(ctx, step, "plan")).toMatchObject({
+    value: "stale",
+    reason: { kind: "output-missing", key: "artifacts/plan.md" },
+  });
 });
 
 test("freshness 6 (L7): otherwise fresh; artifactsOnly neither reads nor compares sources", async () => {
@@ -129,6 +150,14 @@ test("freshness 6 (L7): otherwise fresh; artifactsOnly neither reads nor compare
     value: "fresh",
     unavailable: [],
   });
+});
+
+test("describeStale names the input, output or source that invalidated the stamp", () => {
+  expect(describeStale({ kind: "inputs-redeclared" })).toBe("its declared inputs changed");
+  expect(describeStale({ kind: "source-unavailable", source: "tree" })).toBe('source "tree" cannot be read');
+  expect(describeStale({ kind: "output-missing", key: "artifacts/plan.md" })).toBe(
+    "output artifacts/plan.md was removed since it succeeded",
+  );
 });
 
 // ── Writes ───────────────────────────────────────────────────────────────────

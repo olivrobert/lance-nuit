@@ -9,6 +9,7 @@
 export {
   clearStamp,
   commitPass,
+  describeStale,
   type Fingerprint,
   type Freshness,
   type IgnoredAdvance,
@@ -18,6 +19,7 @@ export {
   restampOutputs,
   sourceKey,
   stampKey,
+  type StaleReason,
   type StepStamp,
   stepFreshness,
   type UnavailableSource,

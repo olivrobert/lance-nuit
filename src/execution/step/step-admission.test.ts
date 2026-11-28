@@ -425,6 +425,28 @@ test("source: a source that cannot be read makes the step stale, and the journal
   expect(unavailable).toHaveLength(1);
   expect(unavailable[0]).toMatchObject({ stepId: "plan", source: "tree" });
   expect(String((unavailable[0] as { reason?: unknown }).reason)).toContain("fatal: not a git repository");
+  expect(events.filter((event) => event.type === "step.stale")).toMatchObject([
+    { stepId: "plan", reason: 'source "tree" cannot be read' },
+  ]);
+});
+
+test("stale: an output edited by hand runs the step, and the journal and the console name that output", async () => {
+  const { values, ctx } = reworkContext({ "plan.md": "v1" });
+  const step = reworkStep({ rework_for: undefined });
+  await stampAsIs(ctx, step.def);
+  values.set("plan.md", "edited");
+  const run = { name: "p", pipeline: "p", pipeline_path: "p.ts", run_dir: ctx.cwd, steps: [step] } as Run;
+  const messages: string[] = [];
+  const output = { emit: (event: { type: string; message?: string }) => void messages.push(event.message ?? "") };
+
+  const admission = await admitStep({ run, step, baseCtx: ctx, budget: { cumulative: 0 }, output });
+
+  expect(admission.kind).toBe("ready");
+  const why = "output artifacts/plan.md was modified since it succeeded";
+  expect(readRunEvents(run.run_dir).filter((event) => event.type === "step.stale")).toMatchObject([
+    { stepId: "plan", reason: why },
+  ]);
+  expect(messages).toEqual([`↻ Plan — stale, running: ${why}`]);
 });
 
 test("source: a done step whose source reads the bytes it was stamped with is skipped as up to date", async () => {

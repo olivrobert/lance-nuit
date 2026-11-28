@@ -107,6 +107,7 @@ export {
   type RetryQuota,
   recordDecision,
   recordSkip,
+  recordStale,
   recordUnavailableSource,
   refundRetry,
 } from "./step-bookkeeping.js";
