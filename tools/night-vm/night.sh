@@ -11,7 +11,9 @@
 # unit clones the VM, wires the ACL and the Claude token, ships the base branch
 # as a bundle, starts the gh broker, runs the project's .lance-nuit/vm-prepare.sh
 # and then `lancenuit run --scan` in a transient unit of the VM, and brings the
-# results back to ~/.lance-nuit/night-runs/<run-id>/ whatever happened.
+# results back to ~/.lance-nuit/night-runs/<run-id>/ whatever happened. The
+# night's runs travel as a checked JSON bundle (`lancenuit export-runs`) and join
+# the host database through `lancenuit import-runs`; no database leaves the VM.
 #
 # Each phase leaves a marker in <run-dir>/phases/; `resume` skips the phases
 # already marked. <run-dir>/live.json says where the night and its tickets
@@ -34,9 +36,10 @@ RUN_TIMEOUT=7h
 PROJECT_DIR=/srv/project
 SECRETS_MOUNT=/mnt/nuit-secrets
 VM_UNIT=night-run
+MAX_BUNDLE_BYTES=$((32 * 1024 * 1024))
 
 usage() {
-	sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
 	exit 2
 }
 
@@ -84,7 +87,18 @@ write_origin() {
 
 # live.json never stops a night: a failure to write it only leaves it stale.
 snapshot() {
-	python3 "$HERE/night_report.py" live "$RUN_DIR" "$@" >/dev/null 2>&1 || echo "live.json not written" >&2
+	python3 "$HERE/night_report.py" live "$RUN_DIR" >/dev/null 2>&1 || echo "live.json not written" >&2
+}
+
+# The night's runs join the host database as a project of their own, rooted at
+# the run directory: the host runner never takes an untrusted VM run for one of
+# the real project's, and the log directories point at the fetched logs.
+# A bundle is checked before the import; neither ever stops a night.
+import_runs() {
+	local pulled=$1 dest=$2 root
+	python3 "$HERE/night_report.py" bundle "$pulled" "$dest" "$PROJECT_DIR" || return 0
+	root=$(cd "$RUN_DIR" && pwd -P)
+	lancenuit import-runs "$dest" --remap-project "$PROJECT_DIR=$root" || echo "runs not imported into the host database" >&2
 }
 
 check_secret_file() {
@@ -110,6 +124,7 @@ launch() {
 	systemd-run --user --unit "nuit-$RUN_ID" --collect --quiet \
 		--setenv=PATH="$PATH" \
 		${PIPELINE_HOME:+--setenv=PIPELINE_HOME="$PIPELINE_HOME"} \
+		${LANCENUIT_DB:+--setenv=LANCENUIT_DB="$LANCENUIT_DB"} \
 		${NIGHT_TOKEN_FILE:+--setenv=NIGHT_TOKEN_FILE="$NIGHT_TOKEN_FILE"} \
 		${NIGHT_GH_TOKEN_FILE:+--setenv=NIGHT_GH_TOKEN_FILE="$NIGHT_GH_TOKEN_FILE"} \
 		--property=TimeoutStopSec=300 \
@@ -334,19 +349,18 @@ phase_prepare() {
 		tee -a "$RUN_DIR/prepare.log"
 }
 
-# The night's state as the VM has it, for live.json: scan records and run
-# states only, read as nuit, bounded in time so a stuck VM cannot hold the poll.
+# The night's state as the VM has it, for live.json and the host database: the
+# runs bundle only, no logs, read as nuit, bounded in time and size so a stuck
+# VM cannot hold the poll nor fill the disk.
 pull_live() {
-	local archive=$RUN_DIR/live.tgz
-	if timeout 30 incus exec "$VM" --user 1001 --group 1001 --env HOME=/home/nuit --cwd "$PROJECT_DIR" -- bash -c '
-		cd .lance-nuit 2>/dev/null || exit 0
-		{
-			find pipeline-history/scans -maxdepth 1 -type f -name "*.json"
-			find work-items -mindepth 5 -maxdepth 5 -type f -name state.json -path "*/runs/*"
-		} 2>/dev/null | head -n 1000 | tar czf - --no-recursion -T -' >"$archive" 2>/dev/null; then
-		snapshot "$archive"
+	local pulled=$RUN_DIR/live-bundle.pulled
+	if timeout 30 incus exec "$VM" --user 1001 --group 1001 --env HOME=/home/nuit --cwd "$PROJECT_DIR" -- \
+		bash -lc 'lancenuit export-runs --project "$1"' _ "$PROJECT_DIR" 2>/dev/null |
+		head -c $((MAX_BUNDLE_BYTES + 1)) >"$pulled"; then
+		import_runs "$pulled" "$RUN_DIR/live-bundle.json"
 	fi
-	rm -f -- "$archive"
+	rm -f -- "$pulled"
+	snapshot
 }
 
 vm_unit_state() {
@@ -394,7 +408,7 @@ phase_run() {
 # unpacked with Python's "data" filter, and nothing of it is executed.
 fetch_results() {
 	say "fetch"
-	in_vm_as_nuit bash -c '
+	in_vm_as_nuit bash -lc '
 		set -u
 		out=/tmp/night-out
 		rm -rf "$out" && mkdir -p "$out"
@@ -405,21 +419,24 @@ fetch_results() {
 		export GIT_INDEX_FILE="$out/index"
 		git read-tree HEAD && git add -A && git diff --cached --binary HEAD >"$out/worktree.patch"
 		rm -f "$out/index"
-		dirs=$(cd .lance-nuit && ls -d work-items pipeline-history 2>/dev/null)
-		[ -z "$dirs" ] || tar czf "$out/lance-nuit.tgz" -C .lance-nuit $dirs
+		lancenuit export-runs --project "$2" --out "$out/runs-bundle.json" || echo "export-runs failed"
+		[ ! -d .lance-nuit/work-items ] || tar czf "$out/lance-nuit.tgz" .lance-nuit/work-items
 		cp /home/nuit/night-run.log "$out/run.log" 2>/dev/null
-		true' _ "$BASE" || echo "fetch inside the VM failed" >&2
+		true' _ "$BASE" "$PROJECT_DIR" || echo "fetch inside the VM failed" >&2
 
 	local file
-	for file in out.bundle worktree.status worktree.patch lance-nuit.tgz run.log; do
+	for file in out.bundle worktree.status worktree.patch lance-nuit.tgz runs-bundle.json run.log; do
 		rm -f -- "${RUN_DIR:?}/$file"
 		incus file pull "$VM/tmp/night-out/$file" "$RUN_DIR/$file" 2>/dev/null || true
 	done
 	[ -s "$RUN_DIR/worktree.patch" ] || rm -f -- "$RUN_DIR/worktree.patch"
 	if [ -f "$RUN_DIR/lance-nuit.tgz" ]; then
-		rm -rf -- "${RUN_DIR:?}/work-items" "${RUN_DIR:?}/pipeline-history"
-		python3 -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' \
-			"$RUN_DIR/lance-nuit.tgz" "$RUN_DIR" || echo "could not unpack lance-nuit.tgz" >&2
+		python3 "$HERE/night_report.py" logs "$RUN_DIR" "$RUN_DIR/lance-nuit.tgz" || echo "could not unpack lance-nuit.tgz" >&2
+	fi
+	if [ -e "$RUN_DIR/runs-bundle.json" ] || [ -L "$RUN_DIR/runs-bundle.json" ]; then
+		import_runs "$RUN_DIR/runs-bundle.json" "$RUN_DIR/.lance-nuit/runs-bundle.json"
+	else
+		echo "no runs bundle came back" >&2
 	fi
 	rm -f -- "$RUN_DIR/phases/bundle-verified"
 	if [ -f "$RUN_DIR/out.bundle" ]; then

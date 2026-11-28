@@ -4,7 +4,7 @@
 The bundle is untrusted. It is imported into a bare repository of its own, never
 into a working clone, and nothing from it is checked out or executed. A
 `nuit/<ticket>` branch is pushed only when its ticket ended `fixed` in a scan
-record, it descends from the base branch, it stays within size bounds, and it
+record of the runs bundle night.sh checked on its way back, it descends from the base branch, it stays within size bounds, and it
 touches no path that runs code on push or on a later checkout. The forge
 credential is the host's `gh` one; the VM never holds it.
 
@@ -31,7 +31,9 @@ REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 BRANCH_REF = re.compile(r"refs/heads/nuit/([1-9][0-9]{0,8})")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
-MAX_SCAN_BYTES = 1024 * 1024
+MAX_RUNS_BUNDLE_BYTES = 32 * 1024 * 1024
+BUNDLE_FORMAT = "lance-nuit.runs-bundle"
+RUNS_BUNDLE = Path(".lance-nuit/runs-bundle.json")
 MAX_HEADER_BYTES = 64 * 1024
 
 PROTECTED_PREFIXES = (
@@ -159,18 +161,30 @@ def bundle_header(bundle: Path) -> tuple[list[str], dict[str, str]]:
     return prerequisites, refs
 
 
-def scan_outcomes(scans: Path, repo: str) -> dict[str, str]:
+def not_json(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def scan_records(bundle: Path) -> list[dict]:
+    """The scan records of the runs bundle, in the order they started; none when it is unreadable."""
+    if bundle.is_symlink() or not bundle.is_file() or bundle.stat().st_size > MAX_RUNS_BUNDLE_BYTES:
+        return []
+    try:
+        data = json.loads(bundle.read_text(), parse_constant=not_json)
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(data, dict) or data.get("format") != BUNDLE_FORMAT or data.get("version") != 1:
+        return []
+    scans = data.get("scans") if isinstance(data.get("scans"), list) else []
+    found = [(str(scan["record"].get("startedAt")), str(scan.get("scanId")), scan["record"])
+             for scan in scans if isinstance(scan, dict) and isinstance(scan.get("record"), dict)]
+    return [record for *_, record in sorted(found, key=lambda entry: entry[:2])]
+
+
+def scan_outcomes(bundle: Path, repo: str) -> dict[str, str]:
     settled: dict[str, str] = {}
-    if not scans.is_dir() or scans.is_symlink():
-        return settled
-    for path in sorted(scans.glob("*.json")):
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_SCAN_BYTES:
-            continue
-        try:
-            record = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict) or record.get("project") != repo:
+    for record in scan_records(bundle):
+        if record.get("project") != repo:
             continue
         tickets = record.get("tickets")
         if not isinstance(tickets, dict):
@@ -361,7 +375,7 @@ def main(argv: list[str]) -> int:
         print(f"REFUSED  {error}", file=sys.stderr)
         return 1
 
-    outcomes = scan_outcomes(run_dir / "pipeline-history" / "scans", opts.repo)
+    outcomes = scan_outcomes(run_dir / RUNS_BUNDLE, opts.repo)
     for branch in branches:
         outcome = outcomes.get(branch.ticket)
         if outcome != "fixed":

@@ -17,7 +17,7 @@ on the maintainer's machine.
 | `harden.sh` | removes `gh`/`glab`/`acli`, installs the `gh` shim, denies the agents' web tools, refreshes `clean` | host |
 | `network-acl.sh` | creates / applies / tests the `nuit` ACL | host |
 | `night.sh` | runs one night end to end: VM, token, code, broker, preparation, run, fetch; `status`, `resume`, `clean` | host |
-| `night_report.py` | settles a finished night, prints `night.sh status`, writes `live.json` ([LIVE.md](LIVE.md)) | host |
+| `night_report.py` | checks the runs bundle and logs from the VM, settles a finished night, prints `night.sh status`, writes `live.json` ([LIVE.md](LIVE.md)) | host |
 | `vm-run.sh` | checks that Claude answers, then runs `lancenuit run --scan` as `nuit` | VM |
 | `broker/gh-broker.py` | relays five `gh issue` shapes using the night's fine-grained token | host |
 | `broker/gh-shim` | the fake `gh` installed in the VM; talks to the broker | VM |
@@ -177,7 +177,7 @@ flowchart LR
   subgraph H["host: unit nuit-run-id"]
     A["vm: clone + ACL"] --> S["secrets: token in /dev/shm,<br>read-only share"] --> B["boot"] --> C["code: bundle of the base"]
     C --> K["broker: first free port<br>8099-8199"] --> P["prepare: vm-prepare.sh<br>as nuit, 15 min max"]
-    F["fetch: nuit/* bundle,<br>work-items, history, logs"] --> X["passed: VM deleted<br>otherwise: VM stopped, kept"]
+    F["fetch: nuit/* bundle,<br>runs bundle, logs"] --> I["import-runs<br>into the host database"] --> X["passed: VM deleted<br>otherwise: VM stopped, kept"]
   end
   subgraph V["VM: unit night-run, uid nuit, 7 h max"]
     Q["claude check"] --> L["lancenuit run --scan"]
@@ -213,19 +213,35 @@ night — success, failure, the 7-hour limit, or a stopped host unit:
 | File | Content |
 |---|---|
 | `out.bundle` | the `nuit/<ticket>` branches above the base, verified against the project |
-| `pipeline-history/`, `work-items/` | lance-nuit's scan records, run statistics and run directories |
+| `.lance-nuit/runs-bundle.json` | the night's runs and scan records, as `lancenuit export-runs` wrote them in the VM, checked |
+| `.lance-nuit/work-items/` | the run directories: `feed.jsonl` and step logs |
+| `live-bundle.json` | the runs bundle of the last poll, for `live.json` ([LIVE.md](LIVE.md)) |
 | `worktree.patch`, `worktree.status` | uncommitted work left in the VM, if any |
 | `night.log`, `prepare.log`, `run.log`, `gh-broker.log` | the unit, the preparation, the VM run, the broker's verdicts |
 | `result.json` | `passed`, `failed` or `cut`, and why |
 
-The archive from the VM is unpacked with Python's `data` filter and nothing in
-it is executed. A night **passes** when the run exited 0, its last scan reached
-its report, every ticket it touched is `fixed`, and the bundle verifies; an
-empty queue passes too. Anything else keeps the VM, stopped, for inspection:
-`night.sh clean` deletes it; run directories are never removed.
+The run state lives in the VM's SQLite database, which never leaves the VM: at
+every poll and at the fetch, `lancenuit export-runs --project /srv/project`
+writes it as a JSON bundle. The host refuses a bundle over 32 MiB, one that is
+not strict JSON, misses an expected field, or holds a run or scan of another
+project than `/srv/project`; a log directory outside that project is dropped.
+An accepted bundle is imported with `lancenuit import-runs <bundle>
+--remap-project /srv/project=<run-dir>`, which can be replayed: the night's
+runs form a project of their own, rooted at the run directory, so the host
+runner never resumes one of them as a run of the real project, and their log
+directories point at the fetched `.lance-nuit/work-items/`. A failed import
+never stops the night.
 
-`status` reads the run directories: state, cost (root runs of
-`pipeline-history/runs.jsonl`), branches of the bundle, and the VM if kept.
+The logs archive is unpacked with Python's `data` filter, may hold nothing but
+`.lance-nuit/work-items/`, and nothing in it is executed. A night **passes**
+when the run exited 0, its last scan reached its report, every ticket it
+touched is `fixed`, and the bundle verifies; an empty queue passes too. Anything
+else keeps the VM, stopped, for inspection: `night.sh clean` deletes it; run
+directories are never removed.
+
+`status` reads the run directories: state, cost (`metrics.costUsd` of the root
+runs of `.lance-nuit/runs-bundle.json`), branches of the bundle, and the VM if
+kept.
 
 ### The broker during a night
 
@@ -320,7 +336,8 @@ the host, holding the forge credential, publishes.
 
 It reads `~/.lance-nuit/night-runs/<run-id>/`: `out.bundle`, holding the
 `nuit/<ticket>` branches above the base branch (`--base`, `main` by default),
-and `pipeline-history/scans/*.json`, the scan records of the run.
+and the scan records of `.lance-nuit/runs-bundle.json`, the runs bundle
+`night.sh` checked on its way back.
 
 ```mermaid
 flowchart LR

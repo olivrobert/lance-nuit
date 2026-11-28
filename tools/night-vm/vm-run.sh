@@ -25,11 +25,11 @@ timeout 180 claude -p "Reply with the single word OK." --model haiku \
 if [ "$REPLAY" = "--replay-interrupted" ]; then
 	# `--replay-interrupted` is refused under `--scan`: the ticket cut in flight
 	# is the one the latest scan record left `running`, replayed alone first.
-	ticket=$(node -e '
-		const fs = require("fs");
-		const dir = ".lance-nuit/pipeline-history/scans";
-		const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort() : [];
-		const last = files.length ? JSON.parse(fs.readFileSync(`${dir}/${files.at(-1)}`, "utf8")) : {};
+	ticket=$(lancenuit export-runs --project /srv/project | node -e '
+		const bundle = JSON.parse(require("fs").readFileSync(0, "utf8"));
+		const key = (scan) => `${scan.record.startedAt}\0${scan.scanId}`;
+		const scans = (bundle.scans ?? []).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+		const last = scans.at(-1)?.record ?? {};
 		const running = Object.entries(last.tickets ?? {}).find(([, t]) => t.state === "running");
 		process.stdout.write(running ? running[0] : "");')
 	if [ -n "$ticket" ]; then

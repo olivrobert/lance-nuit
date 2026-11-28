@@ -1,34 +1,42 @@
 #!/usr/bin/env python3
 """Reads a night run directory: how the run ended, what it cost, what came back.
 
+    night_report.py bundle <pulled-file> <dest> <vm-project-root>
+    night_report.py logs <run-dir> <archive>
     night_report.py classify <run-dir> <failed-phase> <vm-result> <exit-status> <interrupted>
     night_report.py status <runs-dir> [<run-id>]
-    night_report.py live <run-dir> [<live-archive>]
+    night_report.py live <run-dir>
 
+`bundle` checks a runs bundle pulled from the VM (`lancenuit export-runs`) and
+moves it to <dest>, or refuses it (exit 1) and leaves <dest> as it was. `logs`
+unpacks the VM's `.lance-nuit/work-items/` archive into the run directory.
 `classify` settles a finished run into `result.json` (passed, failed or cut) and
 prints its state. `status` prints one line per run, or the detail of one run.
-`live` unpacks the archive pulled from the VM, if given, into `live/`, then
-writes `live.json`: where the night and each of its tickets stand (format in
-LIVE.md). Everything read under `pipeline-history/`, `work-items/` and `live/`
-came back from the VM: it is parsed, never executed, and a malformed file reads
-as absent.
+`live` writes `live.json`: where the night and each of its tickets stand (format
+in LIVE.md). Every bundle and log came back from the VM: it is parsed, never
+executed, and a malformed file reads as absent.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 MAX_RECORD_BYTES = 4 * 1024 * 1024
-MAX_LIVE_MEMBERS = 1000
-MAX_LIVE_BYTES = 32 * 1024 * 1024
+MAX_BUNDLE_BYTES = 32 * 1024 * 1024
+BUNDLE_FORMAT = "lance-nuit.runs-bundle"
+FETCHED_BUNDLE = Path(".lance-nuit/runs-bundle.json")
+LIVE_BUNDLE = Path("live-bundle.json")
+LOGS_DIR = Path(".lance-nuit/work-items")
 MAX_TEXT = 2000
 LIVE_FORMAT = "night-live/1"
 NIGHT_PHASES = ("vm", "secrets", "boot", "code", "broker", "prepare", "run")
@@ -44,12 +52,154 @@ def read_json(path: Path) -> object:
         return None
 
 
-def scan_records(run_dir: Path) -> list[dict]:
-    scans = run_dir / "pipeline-history" / "scans"
-    if not scans.is_dir() or scans.is_symlink():
-        return []
-    records = [read_json(path) for path in sorted(scans.glob("*.json"))]
-    return [record for record in records if isinstance(record, dict)]
+class Refused(ValueError):
+    pass
+
+
+def strict_json(raw: bytes) -> object:
+    def unique(pairs: list) -> dict:
+        keys = [key for key, _ in pairs]
+        if len(set(keys)) != len(keys):
+            raise Refused("duplicate key")
+        return dict(pairs)
+
+    def no_constant(name: str):
+        raise Refused(f"{name} is not JSON")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=no_constant)
+
+
+def optional_text(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def under(path: object, root: str) -> bool:
+    return (isinstance(path, str) and posixpath.isabs(path) and posixpath.normpath(path) == path
+            and path.startswith(root.rstrip("/") + "/"))
+
+
+def checked_run(run: object, vm_root: str | None) -> dict:
+    if not isinstance(run, dict):
+        raise Refused("run is not an object")
+    run_id, state, metrics, events = run.get("runId"), run.get("state"), run.get("metrics"), run.get("events")
+    if not isinstance(run_id, str) or not SAFE_NAME.match(run_id):
+        raise Refused("run without a plain runId")
+    if not (isinstance(state, dict) and isinstance(metrics, dict) and isinstance(events, list)
+            and isinstance(run.get("projectRoot"), str) and isinstance(run.get("projectName"), str)
+            and isinstance(run.get("historyOnly"), bool) and isinstance(run.get("isLatest"), bool)
+            and all(optional_text(run.get(key)) for key in ("logDir", "origin", "branch", "commitSha"))
+            and (run.get("closure") is None or isinstance(run.get("closure"), dict))
+            and all(isinstance(event, dict) and type(event.get("seq")) is int and isinstance(event.get("event"), dict)
+                    for event in events)):
+        raise Refused(f"run {run_id} lacks an expected field")
+    if state.get("runId", run_id) != run_id:
+        raise Refused(f"run {run_id} carries the state of another run")
+    if vm_root is not None:
+        if run["projectRoot"] != vm_root:
+            raise Refused(f"run {run_id} belongs to another project")
+        # The host import remaps only paths under the VM's project: any other
+        # log directory would land in the host database as a host path.
+        if run.get("logDir") is not None and not under(run["logDir"], vm_root):
+            run["logDir"] = None
+    return run
+
+
+def checked_scan(scan: object, vm_root: str | None) -> dict:
+    if not (isinstance(scan, dict) and isinstance(scan.get("scanId"), str) and SAFE_NAME.match(scan["scanId"])
+            and isinstance(scan.get("projectRoot"), str) and isinstance(scan.get("projectName"), str)
+            and isinstance(scan.get("record"), dict)):
+        raise Refused("scan lacks an expected field")
+    if vm_root is not None and scan["projectRoot"] != vm_root:
+        raise Refused(f"scan {scan['scanId']} belongs to another project")
+    return scan
+
+
+def checked_bundle(data: object, vm_root: str | None = None) -> dict:
+    if not isinstance(data, dict) or data.get("format") != BUNDLE_FORMAT or data.get("version") != 1:
+        raise Refused(f"not a {BUNDLE_FORMAT} v1")
+    runs, scans = data.get("runs"), data.get("scans")
+    if not isinstance(runs, list) or not isinstance(scans, list) or not isinstance(data.get("exportedAt"), str):
+        raise Refused("runs, scans or exportedAt missing")
+    data["runs"] = [checked_run(run, vm_root) for run in runs]
+    data["scans"] = [checked_scan(scan, vm_root) for scan in scans]
+    if len({run["runId"] for run in data["runs"]}) != len(data["runs"]):
+        raise Refused("a run appears twice")
+    return data
+
+
+def read_untrusted(path: Path, limit: int) -> bytes:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise Refused(f"cannot open {path.name}: {error.strerror}")
+    with os.fdopen(descriptor, "rb") as reader:
+        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+            raise Refused(f"{path.name} is not a regular file")
+        raw = reader.read(limit + 1)
+    if len(raw) > limit:
+        raise Refused(f"{path.name} exceeds {limit} bytes")
+    return raw
+
+
+def load_bundle(path: Path, vm_root: str | None = None) -> dict:
+    try:
+        return checked_bundle(strict_json(read_untrusted(path, MAX_BUNDLE_BYTES)), vm_root)
+    except (OSError, UnicodeDecodeError, RecursionError, ValueError) as error:
+        raise Refused(str(error)) from error
+
+
+def read_bundle(path: Path) -> dict | None:
+    try:
+        return load_bundle(path)
+    except Refused:
+        return None
+
+
+def accept_bundle(pulled: Path, dest: Path, vm_root: str) -> str | None:
+    """Moves a checked bundle to `dest`; on refusal, says why and keeps the previous one."""
+    try:
+        bundle = load_bundle(pulled, vm_root)
+    except Refused as error:
+        return str(error)
+    finally:
+        pulled.unlink(missing_ok=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    part.write_text(json.dumps(bundle, ensure_ascii=False) + "\n")
+    os.replace(part, dest)
+    return None
+
+
+def unpack_logs(run_dir: Path, archive: Path) -> bool:
+    """Swaps the run's logs for those of the archive, which may hold nothing else."""
+    part = run_dir / "logs.part"
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir()
+    try:
+        with tarfile.open(archive) as tar:
+            for member in tar.getmembers():
+                parts = PurePosixPath(member.name).parts
+                if parts[:2] != LOGS_DIR.parts or ".." in parts or not (member.isfile() or member.isdir()):
+                    raise tarfile.TarError(f"refused member {member.name[:80]!r}")
+            tar.extractall(part, filter="data")
+    except (OSError, tarfile.TarError) as error:
+        shutil.rmtree(part, ignore_errors=True)
+        print(f"logs not unpacked: {error}", file=sys.stderr)
+        return False
+    target = run_dir / LOGS_DIR
+    target.parent.mkdir(exist_ok=True)
+    shutil.rmtree(target, ignore_errors=True)
+    if (part / LOGS_DIR).is_dir():
+        (part / LOGS_DIR).rename(target)
+    shutil.rmtree(part, ignore_errors=True)
+    return True
+
+
+def scan_records(bundle: dict | None) -> list[dict]:
+    """Scan records in the order they started: a resumed scan comes after the one it resumed."""
+    scans = bundle["scans"] if bundle else []
+    ordered = sorted(scans, key=lambda scan: (str(scan["record"].get("startedAt") or ""), scan["scanId"]))
+    return [scan["record"] for scan in ordered]
 
 
 def ticket_outcomes(records: list[dict]) -> dict[str, str]:
@@ -69,21 +219,12 @@ def ticket_outcomes(records: list[dict]) -> dict[str, str]:
     return outcomes
 
 
-def cost_usd(run_dir: Path) -> float | None:
-    path = run_dir / "pipeline-history" / "runs.jsonl"
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RECORD_BYTES:
+def cost_usd(bundle: dict | None) -> float | None:
+    if bundle is None:
         return None
-    latest: dict[str, dict] = {}
-    for line in path.read_text().splitlines():
-        try:
-            run = json.loads(line)
-        except ValueError:
-            continue
-        # A nested run's spend is already folded into its parent's step.
-        if isinstance(run, dict) and isinstance(run.get("runId"), str) and not run.get("parentRunId"):
-            latest[run["runId"]] = run
-    costs = [run.get("costUsd") for run in latest.values()]
-    return sum(float(cost) for cost in costs if isinstance(cost, (int, float)))
+    # A nested run's spend is already folded into its parent's step.
+    costs = [run["metrics"].get("costUsd") for run in bundle["runs"] if not run["state"].get("parentRunId")]
+    return sum(float(cost) for cost in costs if number(cost) is not None)
 
 
 def branches(run_dir: Path) -> list[str]:
@@ -105,7 +246,7 @@ def classify(run_dir: Path, failed_phase: str, vm_result: str, exit_status: str,
         return "failed", f"phase {failed_phase} failed"
     if exit_status != "0":
         return "failed", f"the VM run exited {exit_status or 'without a status'} (run.log)"
-    records = scan_records(run_dir)
+    records = scan_records(read_bundle(run_dir / FETCHED_BUNDLE))
     if not records:
         return "failed", "no scan record came back"
     last = records[-1]
@@ -145,41 +286,11 @@ def mapping(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def unpack_live(run_dir: Path, archive: Path) -> bool:
-    """Swaps `live/` for what the VM sent, or leaves the previous one untouched."""
-    if archive.is_symlink() or not archive.is_file() or archive.stat().st_size > MAX_LIVE_BYTES:
-        return False
-    part = run_dir / "live.part"
-    shutil.rmtree(part, ignore_errors=True)
-    part.mkdir()
-    try:
-        with tarfile.open(archive) as tar:
-            members = tar.getmembers()
-            if (len(members) > MAX_LIVE_MEMBERS or sum(member.size for member in members) > MAX_LIVE_BYTES
-                    or not all(member.isfile() or member.isdir() for member in members)):
-                raise tarfile.TarError("refused archive")
-            tar.extractall(part, filter="data")
-    except (OSError, tarfile.TarError):
-        shutil.rmtree(part, ignore_errors=True)
-        return False
-    os.utime(part)
-    live, old = run_dir / "live", run_dir / "live.old"
-    shutil.rmtree(old, ignore_errors=True)
-    if live.is_dir() and not live.is_symlink():
-        live.rename(old)
-    part.rename(live)
-    shutil.rmtree(old, ignore_errors=True)
-    return True
-
-
-def latest_source(run_dir: Path) -> tuple[Path, Path | None]:
-    """The last word on the night, and what dates it: the fetch, or a later pull from the VM."""
-    fetched, live = run_dir / "lance-nuit.tgz", run_dir / "live"
-    live_ok = live.is_dir() and not live.is_symlink()
-    fetched_ok = fetched.is_file() and not fetched.is_symlink()
-    if live_ok and (not fetched_ok or live.stat().st_mtime > fetched.stat().st_mtime):
-        return live, live
-    return run_dir, fetched if fetched_ok else None
+def latest_source(run_dir: Path) -> Path | None:
+    """The last word on the night: the fetch, or a later pull from the VM."""
+    candidates = [path for path in (run_dir / FETCHED_BUNDLE, run_dir / LIVE_BUNDLE)
+                  if path.is_file() and not path.is_symlink()]
+    return max(candidates, key=lambda path: path.stat().st_mtime, default=None)
 
 
 def scan_tickets(records: list[dict]) -> list[tuple[str, dict]]:
@@ -196,18 +307,8 @@ def scan_tickets(records: list[dict]) -> list[tuple[str, dict]]:
     return [(ticket, entry) for ticket, entry in entries.items() if SAFE_NAME.match(ticket)]
 
 
-def run_states(source: Path) -> list[dict]:
-    items = source / "work-items"
-    if items.is_symlink() or not items.is_dir():
-        return []
-    states = []
-    for path in sorted(items.glob("*/runs/*/*/state.json"))[:MAX_LIVE_MEMBERS]:
-        if path.parent.is_symlink():
-            continue
-        state = read_json(path)
-        if isinstance(state, dict) and isinstance(state.get("runId"), str):
-            states.append(state)
-    return states
+def run_states(bundle: dict | None) -> list[dict]:
+    return [dict(run["state"], runId=run["runId"]) for run in bundle["runs"]] if bundle else []
 
 
 def ticket_run(ticket: str, entry: dict, states: list[dict]) -> dict | None:
@@ -309,15 +410,16 @@ def night_phase(run_dir: Path) -> dict | None:
 
 
 def live(run_dir: Path) -> dict:
-    source, dated_by = latest_source(run_dir)
-    states = run_states(source)
+    source = latest_source(run_dir)
+    bundle = None if source is None else read_bundle(source)
+    states = run_states(bundle)
     result = read_json(run_dir / "result.json")
     result = result if isinstance(result, dict) else None
     return {
         "format": LIVE_FORMAT,
         "night": run_dir.name,
         "writtenAt": iso_now(),
-        "contactAt": None if dated_by is None else mtime_iso(dated_by),
+        "contactAt": None if source is None else mtime_iso(source),
         "phase": night_phase(run_dir),
         "phasesDone": [
             {"name": name, "at": text((run_dir / "phases" / name).read_text().strip(), 40)}
@@ -336,14 +438,12 @@ def live(run_dir: Path) -> dict:
                 "run": None if (state := ticket_run(ticket, entry, states)) is None
                 else run_view(state, held=result is None and entry.get("state") == "running"),
             }
-            for ticket, entry in scan_tickets(scan_records(source))
+            for ticket, entry in scan_tickets(scan_records(bundle))
         ],
     }
 
 
-def write_live(run_dir: Path, archive: Path | None) -> None:
-    if archive is not None:
-        unpack_live(run_dir, archive)
+def write_live(run_dir: Path) -> None:
     part = run_dir / "live.json.part"
     part.write_text(json.dumps(live(run_dir), ensure_ascii=False) + "\n")
     os.replace(part, run_dir / "live.json")
@@ -374,7 +474,8 @@ def summary(run_dir: Path) -> dict:
         state = f"running ({phase['name'] if phase else 'starting'})"
     else:
         state = str(result.get("state") or "cut")
-    cost = cost_usd(run_dir)
+    bundle = read_bundle(run_dir / FETCHED_BUNDLE)
+    cost = cost_usd(bundle)
     return {
         "run": run_id,
         "state": state,
@@ -382,7 +483,7 @@ def summary(run_dir: Path) -> dict:
         "cost": "-" if cost is None else f"${cost:.2f}",
         "branches": branches(run_dir),
         "vm": vm_state(run_id),
-        "tickets": ticket_outcomes(scan_records(run_dir)),
+        "tickets": ticket_outcomes(scan_records(bundle)),
         "phases": phases,
     }
 
@@ -409,6 +510,14 @@ def print_detail(row: dict, run_dir: Path) -> None:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 4 and argv[0] == "bundle":
+        refusal = accept_bundle(Path(argv[1]), Path(argv[2]), argv[3])
+        if refusal:
+            print(f"runs bundle refused: {refusal[:200]}", file=sys.stderr)
+            return 1
+        return 0
+    if len(argv) == 3 and argv[0] == "logs":
+        return 0 if unpack_logs(Path(argv[1]), Path(argv[2])) else 1
     if len(argv) == 6 and argv[0] == "classify":
         run_dir = Path(argv[1])
         state, reason = classify(run_dir, *argv[2:])
@@ -417,8 +526,8 @@ def main(argv: list[str]) -> int:
         }) + "\n")
         print(state)
         return 0
-    if argv and argv[0] == "live" and len(argv) in (2, 3):
-        write_live(Path(argv[1]), Path(argv[2]) if len(argv) == 3 else None)
+    if len(argv) == 2 and argv[0] == "live":
+        write_live(Path(argv[1]))
         return 0
     if argv and argv[0] == "status" and len(argv) in (2, 3):
         runs_dir = Path(argv[1])

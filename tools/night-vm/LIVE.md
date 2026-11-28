@@ -16,7 +16,7 @@ resumed the night (`chief:<thread>` for instance), when that caller had one.
   "format": "night-live/1",
   "night": "hypnose-20261114-213000",          // the run id, also the folder's name
   "writtenAt": "2026-11-14T22:41:07+00:00",
-  "contactAt": "2026-11-14T22:41:06+00:00",    // last state read from the VM; null before any
+  "contactAt": "2026-11-14T22:41:06+00:00",    // last runs bundle accepted from the VM; null before any
   "phase": { "name": "run", "since": "…" },   // vm secrets boot code broker prepare run; null before the first
   "phasesDone": [{ "name": "vm", "at": "…" }], // in night order, a resumed night keeps its earlier ones
   "result": null,                              // once ended: { "state": "passed|failed|cut", "reason", "at" }
@@ -52,7 +52,7 @@ out.
 ## A run that died RUNNING
 
 `lancenuit inspect` reads a `RUNNING` run as `ABORTED` (interrupted) when no live
-process holds its `runner.lock`. That pid lives in the VM, so the host cannot
+process holds its run lock. That pid lives in the VM, so the host cannot
 probe it: `live.json` reads a run as held only while the night has no `result`
 and the scan still says its ticket is `running`. A runner that dies while the
 VM unit keeps going therefore still reads `RUNNING` until the unit ends, the
@@ -65,7 +65,11 @@ the host unit, stopped answering: `night.sh status <run-id>` says which.
 
 ## Trust
 
-What `live.json` reports came from the VM, which runs an agent: `night_report.py`
-reads the VM's archive with tar's `data` filter, refuses links, bounds its size
-and member count, keeps only the fields above, and never uses a name from the
-VM as a path. A reader should still validate the file against this format.
+What `live.json` reports came from the VM, which runs an agent. At each poll,
+the VM writes its runs and scan records as a JSON bundle (`lancenuit
+export-runs`); `night_report.py` refuses a link, a bundle over 32 MiB, one that
+is not strict JSON, misses an expected field or holds another project, and
+otherwise keeps it as `live-bundle.json`. `live.json` reads that bundle or the
+one of the final fetch, whichever is newer, keeps only the fields above, and
+never uses a name from the VM as a path. A reader should still validate the file
+against this format.

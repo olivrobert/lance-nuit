@@ -1,5 +1,6 @@
 """Offline checks of night.sh: fake incus and systemd, real git and broker."""
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -16,6 +17,31 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("night_report", HERE / "night_report.py")
 night_report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(night_report)
+
+VM_ROOT = "/srv/project"
+
+
+def scan_of(scan_id, tickets, started="2026-11-14T21:35:00Z", finished=True, project_root=VM_ROOT):
+    return {"scanId": scan_id, "projectRoot": project_root, "projectName": "project",
+            "record": {"version": 1, "project": "owner/hypnose", "startedAt": started,
+                       "finishedAt": "2026-11-14T22:00:00Z" if finished else None, "abort": None,
+                       "discovered": list(tickets), "tickets": tickets}}
+
+
+def run_of(state, cost=None, project_root=VM_ROOT):
+    log_dir = f"{project_root}/.lance-nuit/work-items/{state.get('ticket', 'x')}/runs/claude/{state['runId']}"
+    return {"runId": state["runId"], "projectRoot": project_root, "projectName": "project", "historyOnly": False,
+            "state": state, "isLatest": True, "logDir": log_dir, "origin": None, "branch": None,
+            "commitSha": None, "closure": None,
+            "metrics": {"costUsd": cost, "costEstimated": False, "costUnknown": cost is None, "durationMs": None,
+                        "tokens": {"input": None, "output": None, "cacheRead": None, "cacheWrite": None}},
+            "events": [{"seq": 1, "event": {"ts": "2026-11-14T21:36:00Z", "type": "run.started",
+                                            "runId": state["runId"]}}]}
+
+
+def bundle_of(scans=(), runs=()):
+    return {"format": "lance-nuit.runs-bundle", "version": 1, "exportedAt": "2026-11-14T22:00:00Z",
+            "runs": list(runs), "scans": list(scans)}
 
 FAKE_INCUS = r'''#!/usr/bin/env python3
 import json, os, shutil, sys
@@ -58,8 +84,10 @@ elif args[0] == "exec":
         sys.exit(1)
     if "vm-prepare.sh" in line:
         sys.exit(int(os.environ.get("PREPARE_EXIT", "0")))
-    if "tar czf - " in line and os.environ.get("LIVE_TGZ"):
-        sys.stdout.buffer.write(Path(os.environ["LIVE_TGZ"]).read_bytes())
+    if "export-runs" in line and "--out" not in line:
+        if not os.environ.get("LIVE_BUNDLE"):
+            sys.exit(1)
+        sys.stdout.buffer.write(Path(os.environ["LIVE_BUNDLE"]).read_bytes())
     if "systemctl show" in line:
         print("SubState=" + os.environ.get("VM_UNIT_SUB", "exited"))
         print("Result=" + os.environ.get("VM_UNIT_RESULT", "success"))
@@ -94,7 +122,10 @@ class NightTests(unittest.TestCase):
                         NIGHT_SECRETS_ROOT=str(self.secrets),
                         NIGHT_GATEWAY="127.0.0.1", NIGHT_POLL_SECONDS="0",
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        for inherited in ("LANCENUIT_ORIGIN", "LANCENUIT_DB"):
+            self.env.pop(inherited, None)
         self.executable("incus", FAKE_INCUS)
+        self.executable("lancenuit", '#!/bin/sh\nprintf "lancenuit %s\\n" "$*" >> "$CALL_LOG"\n')
         self.executable("gh", '#!/bin/sh\nexit "${AUTH_EXIT:-0}"\n')
         self.executable("loginctl", "#!/bin/sh\necho yes\n")
         self.executable("systemd-inhibit", "#!/bin/sh\nexit 0\n")
@@ -147,21 +178,24 @@ class NightTests(unittest.TestCase):
             (run_dir / "phases" / phase).write_text("")
         return run_id, run_dir
 
-    def fetched(self, scan_tickets, states=(), name="fetch", archive_name="lance-nuit.tgz"):
+    def fetched(self, scan_tickets, states=(), name="fetch", project_root=VM_ROOT):
+        """What the VM leaves in /tmp/night-out: the runs bundle and the logs archive."""
         fetch = self.root / name
-        (fetch / "pipeline-history/scans").mkdir(parents=True)
-        (fetch / "pipeline-history/scans/20261114T213500000Z-claude-1.json").write_text(json.dumps(
-            {"project": "owner/hypnose", "finishedAt": "2026-11-14T22:00:00Z", "abort": None,
-             "discovered": list(scan_tickets), "tickets": scan_tickets}))
+        logs = fetch / ".lance-nuit/work-items"
+        logs.mkdir(parents=True)
         for state in states:
-            folder = fetch / "work-items" / state["ticket"] / "runs/claude" / state["runId"]
+            folder = logs / state["ticket"] / "runs/claude" / state["runId"]
             folder.mkdir(parents=True)
-            (folder / "state.json").write_text(json.dumps(state))
-        with tarfile.open(fetch / archive_name, "w:gz") as archive:
-            for top in ("pipeline-history", "work-items"):
-                if (fetch / top).exists():
-                    archive.add(fetch / top, arcname=top)
+            (folder / "feed.jsonl").write_text('{"type":"runner.finished"}\n')
+        with tarfile.open(fetch / "lance-nuit.tgz", "w:gz") as archive:
+            archive.add(logs, arcname=".lance-nuit/work-items")
+        (fetch / "runs-bundle.json").write_text(json.dumps(bundle_of(
+            [scan_of("20261114T213500000Z-claude-1", scan_tickets, project_root=project_root)],
+            [run_of(state, project_root=project_root) for state in states])))
         return str(fetch)
+
+    def imports(self):
+        return [call for call in self.calls() if call.startswith("lancenuit import-runs")]
 
     def live(self, run_dir):
         return json.loads((run_dir / "live.json").read_text())
@@ -249,14 +283,18 @@ class NightTests(unittest.TestCase):
                               "attempts": [{"attempt": 1, "status": "failed"}, {"attempt": 2, "status": "running"}]},
                              {"id": "commit", "status": "pending"}]}
         pulled = Path(self.fetched({"18": {"state": "running", "startedAt": "2026-11-14T21:36:00Z"}, "19": {"state": "pending"}},
-                                   [running], name="vm", archive_name="live.tgz")) / "live.tgz"
+                                   [running], name="vm")) / "runs-bundle.json"
         done = dict(running, status="PASS", steps=[dict(step, status="done") for step in running["steps"]])
-        result = self.night("_run", run_id, LIVE_TGZ=str(pulled),
+        result = self.night("_run", run_id, LIVE_BUNDLE=str(pulled),
                             FETCH_DIR=self.fetched({"18": {"state": "done", "outcome": "fixed", "runId": "r1"}}, [done]),
                             VM_UNIT_RESULT="exit-code", VM_UNIT_STATUS="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(json.loads((run_dir / "live/work-items/18/runs/claude/r1/state.json").read_text())["status"],
-                         "RUNNING")
+        [live_run] = json.loads((run_dir / "live-bundle.json").read_text())["runs"]
+        self.assertEqual(live_run["state"]["status"], "RUNNING")
+        self.assertTrue((run_dir / ".lance-nuit/work-items/18/runs/claude/r1/feed.jsonl").is_file())
+        remap = f"--remap-project /srv/project={run_dir.resolve()}"
+        self.assertEqual(self.imports(), [f"lancenuit import-runs {run_dir}/live-bundle.json {remap}",
+                                          f"lancenuit import-runs {run_dir}/.lance-nuit/runs-bundle.json {remap}"])
         live = self.live(run_dir)
         self.assertEqual(live["format"], "night-live/1")
         self.assertEqual(live["phase"]["name"], "run")
@@ -312,7 +350,28 @@ class NightTests(unittest.TestCase):
         self.assertEqual(json.loads((run_dir / "result.json").read_text())["state"], "passed")
         self.assertIn(f"delete nuit-{run_id} --force", self.calls())
         self.assertEqual(list(self.secrets.iterdir()), [])
-        self.assertTrue((run_dir / "pipeline-history/scans").is_dir())
+        self.assertTrue((run_dir / ".lance-nuit/runs-bundle.json").is_file())
+        self.assertFalse((run_dir / "runs-bundle.json").exists())
+
+    def test_a_bundle_of_another_project_is_neither_kept_nor_imported(self):
+        run_id, run_dir = self.make_run()
+        result = self.night("_run", run_id, FETCH_DIR=self.fetched(
+            {"18": {"state": "done", "outcome": "fixed"}}, [{"runId": "r1", "ticket": "18", "status": "PASS"}],
+            project_root="/home/someone/app"))
+        self.assertIn("belongs to another project", result.stdout + result.stderr)
+        self.assertEqual(self.imports(), [])
+        self.assertFalse((run_dir / ".lance-nuit/runs-bundle.json").exists())
+        self.assertEqual(json.loads((run_dir / "result.json").read_text())["reason"], "no scan record came back")
+
+    def test_the_fetch_brings_back_logs_and_bundle_but_never_a_database(self):
+        run_id, _ = self.make_run()
+        self.night("_run", run_id, FETCH_DIR=self.fetched({}))
+        pulls = [call.split()[2] for call in self.calls() if call.startswith("file pull")]
+        self.assertIn(f"nuit-{run_id}/tmp/night-out/runs-bundle.json", pulls)
+        self.assertFalse(any("sqlite" in pull for pull in pulls))
+        log = self.log.read_text()
+        self.assertRegex(log, r'(?s)lancenuit export-runs --project "\$2" --out "\$out/runs-bundle\.json"'
+                              r'.*tar czf "\$out/lance-nuit\.tgz" \.lance-nuit/work-items\n.*_ main /srv/project\n')
 
     def test_a_failed_run_keeps_the_vm_stopped_without_its_token(self):
         run_id, run_dir = self.make_run()
@@ -393,25 +452,37 @@ class ReportTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.run_dir = Path(self.directory.name)
-        (self.run_dir / "pipeline-history/scans").mkdir(parents=True)
         (self.run_dir / "phases").mkdir()
+        self.scans, self.runs = [], []
 
-    def scan(self, name, tickets, finished=True):
-        (self.run_dir / "pipeline-history/scans" / name).write_text(json.dumps(
-            {"finishedAt": "2026-11-15T03:00:00Z" if finished else None, "abort": None, "tickets": tickets}))
+    def save(self, path=".lance-nuit/runs-bundle.json"):
+        target = self.run_dir / path
+        target.parent.mkdir(exist_ok=True)
+        target.write_text(json.dumps(bundle_of(self.scans, self.runs)))
+        return target
+
+    def scan(self, scan_id, tickets, started="2026-11-15T01:00:00Z", finished=True):
+        self.scans.append(scan_of(scan_id, tickets, started, finished))
+        self.save()
+
+    def accept(self, data, raw=None):
+        pulled = self.run_dir / "pulled.json"
+        pulled.write_text(raw if raw is not None else json.dumps(data))
+        dest = self.run_dir / "accepted.json"
+        return night_report.accept_bundle(pulled, dest, VM_ROOT), dest
 
     def test_a_resumed_scan_has_the_last_word_on_a_ticket(self):
-        self.scan("1.json", {"18": {"state": "running"}}, finished=False)
-        self.scan("2.json", {"18": {"state": "done", "outcome": "fixed"}})
+        self.scan("b-resumed", {"18": {"state": "done", "outcome": "fixed"}}, started="2026-11-15T02:00:00Z")
+        self.scan("a-first", {"18": {"state": "running"}}, started="2026-11-15T01:00:00Z", finished=False)
         (self.run_dir / "phases/bundle-verified").write_text("")
         self.assertEqual(night_report.classify(self.run_dir, "", "success", "0", "0"), ("passed", "#18 fixed"))
 
     def test_an_escalated_ticket_keeps_the_vm(self):
-        self.scan("1.json", {"18": {"state": "done", "outcome": "escalated"}})
+        self.scan("1", {"18": {"state": "done", "outcome": "escalated"}})
         self.assertEqual(night_report.classify(self.run_dir, "", "success", "0", "0"), ("failed", "#18 escalated"))
 
     def test_a_fixed_ticket_needs_a_verified_bundle(self):
-        self.scan("1.json", {"18": {"state": "done", "outcome": "fixed"}})
+        self.scan("1", {"18": {"state": "done", "outcome": "fixed"}})
         self.assertEqual(night_report.classify(self.run_dir, "", "success", "0", "0")[0], "failed")
 
     def test_a_running_ticket_reads_its_root_run_touched_since_it_started(self):
@@ -427,24 +498,83 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(night_report.ticket_run("18", {"state": "done", "runId": "old"}, states)["runId"], "old")
 
     def test_live_lists_the_tickets_found_and_drops_names_that_could_be_paths(self):
-        self.scan("1.json", {"18": {"state": "running"}, "../x": {"state": "done"}}, finished=False)
-        records = json.loads((self.run_dir / "pipeline-history/scans/1.json").read_text())
-        records["discovered"] = ["17", "18"]
-        (self.run_dir / "pipeline-history/scans/1.json").write_text(json.dumps(records))
+        self.scan("1", {"18": {"state": "running"}, "../x": {"state": "done"}}, finished=False)
+        self.scans[0]["record"]["discovered"] = ["17", "18"]
+        self.save()
         self.assertEqual([(t["ticket"], t["state"]) for t in night_report.live(self.run_dir)["tickets"]],
                          [("17", "pending"), ("18", "running")])
 
-    def test_a_pull_with_a_link_leaves_the_previous_live_folder(self):
-        (self.run_dir / "live").mkdir()
-        (self.run_dir / "live/kept").write_text("")
-        archive = self.run_dir / "pulled.tgz"
+    def test_live_reads_the_latest_of_the_fetch_and_the_live_pull(self):
+        self.scan("1", {"18": {"state": "done", "outcome": "fixed"}})
+        fetched = self.run_dir / ".lance-nuit/runs-bundle.json"
+        self.scans = [scan_of("1", {"18": {"state": "running"}}, finished=False)]
+        pulled = self.save("live-bundle.json")
+        os.utime(fetched, (1_000, 1_000))
+        self.assertEqual(night_report.live(self.run_dir)["tickets"][0]["state"], "running")
+        os.utime(pulled, (500, 500))
+        self.assertEqual(night_report.live(self.run_dir)["tickets"][0]["state"], "done")
+
+    def test_a_bundle_is_accepted_whole_and_keeps_only_log_dirs_of_the_vm_project(self):
+        inside = run_of({"runId": "r1", "ticket": "18"})
+        outside = dict(run_of({"runId": "r2", "ticket": "18"}), logDir="/home/olivier/.ssh")
+        climbing = dict(run_of({"runId": "r3", "ticket": "18"}), logDir="/srv/project/../../home/olivier")
+        refusal, dest = self.accept(bundle_of([scan_of("1", {})], [inside, outside, climbing]))
+        self.assertIsNone(refusal)
+        self.assertFalse((self.run_dir / "pulled.json").exists())
+        runs = json.loads(dest.read_text())["runs"]
+        self.assertEqual([run["logDir"] for run in runs], [inside["logDir"], None, None])
+
+    def test_a_bundle_that_breaks_the_format_is_refused_and_the_previous_one_kept(self):
+        good = bundle_of([scan_of("1", {})], [run_of({"runId": "r1"})])
+        self.assertIsNone(self.accept(good)[0])
+        cases = {
+            "another version": (dict(good, version=2), None),
+            "another project": (bundle_of([], [run_of({"runId": "r1"}, project_root="/home/olivier/app")]), None),
+            "a scan of another project": (bundle_of([scan_of("1", {}, project_root="/")]), None),
+            "a path for a run id": (bundle_of([], [run_of({"runId": "../r1"})]), None),
+            "a state of another run": (bundle_of([], [dict(run_of({"runId": "r1"}), state={"runId": "r2"})]), None),
+            "a missing field": (bundle_of([], [{k: v for k, v in run_of({"runId": "r1"}).items() if k != "metrics"}]), None),
+            "a run twice": (bundle_of([], [run_of({"runId": "r1"})] * 2), None),
+            "NaN": (None, json.dumps(good).replace('"version": 1', '"version": NaN')),
+            "a duplicate key": (None, json.dumps(good)[:-1] + ', "runs": []}'),
+            "not JSON": (None, "{"),
+        }
+        for name, (data, raw) in cases.items():
+            with self.subTest(name):
+                refusal, dest = self.accept(data, raw)
+                self.assertIsNotNone(refusal)
+                self.assertEqual(json.loads(dest.read_text())["runs"][0]["runId"], "r1")
+                self.assertFalse((self.run_dir / "pulled.json").exists())
+
+    def test_an_oversized_or_linked_bundle_is_refused(self):
+        target = self.run_dir / "elsewhere.json"
+        target.write_text(json.dumps(bundle_of()))
+        pulled = self.run_dir / "pulled.json"
+        pulled.symlink_to(target)
+        self.assertIn("cannot open", night_report.accept_bundle(pulled, self.run_dir / "dest.json", VM_ROOT))
+        pulled.write_bytes(b" " * (night_report.MAX_BUNDLE_BYTES + 1))
+        self.assertIn("exceeds", night_report.accept_bundle(pulled, self.run_dir / "dest.json", VM_ROOT))
+        self.assertFalse((self.run_dir / "dest.json").exists())
+
+    def test_the_logs_archive_may_hold_the_work_items_only(self):
+        archive = self.run_dir / "lance-nuit.tgz"
+        for name, kind in (("run.env", tarfile.REGTYPE), (".lance-nuit/runs-bundle.json", tarfile.REGTYPE),
+                           (".lance-nuit/work-items/evil", tarfile.SYMTYPE)):
+            with self.subTest(name), tarfile.open(archive, "w:gz") as tar:
+                member = tarfile.TarInfo(name)
+                member.type, member.linkname = kind, "/etc" if kind == tarfile.SYMTYPE else ""
+                tar.addfile(member, io.BytesIO(b""))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(night_report.unpack_logs(self.run_dir, archive))
+            self.assertFalse((self.run_dir / "run.env").exists())
+            self.assertFalse((self.run_dir / "logs.part").exists())
         with tarfile.open(archive, "w:gz") as tar:
-            link = tarfile.TarInfo("work-items/evil")
-            link.type, link.linkname = tarfile.SYMTYPE, "/etc"
-            tar.addfile(link)
-        self.assertFalse(night_report.unpack_live(self.run_dir, archive))
-        self.assertTrue((self.run_dir / "live/kept").exists())
-        self.assertFalse((self.run_dir / "live.part").exists())
+            data = b'{"type":"runner.finished"}\n'
+            member = tarfile.TarInfo(".lance-nuit/work-items/18/runs/claude/r1/feed.jsonl")
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+        self.assertTrue(night_report.unpack_logs(self.run_dir, archive))
+        self.assertTrue((self.run_dir / ".lance-nuit/work-items/18/runs/claude/r1/feed.jsonl").is_file())
 
     def test_a_running_run_shows_its_spend_and_age_before_any_total(self):
         state = {"runId": "fork", "status": "RUNNING", "createdAt": "2026-11-14T21:00:00Z", "inheritedSpendUsd": 1.5,
@@ -463,10 +593,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual((view["status"], view["interrupted"], view["durationMs"]), ("ABORTED", True, 300000))
         self.assertEqual([step["status"] for step in view["steps"]], ["aborted"])
         self.assertEqual([step["status"] for step in night_report.run_view(state, now)["steps"]], ["running"])
-        self.scan("1.json", {"18": {"state": "done", "outcome": "failed", "runId": "r"}})
-        path = self.run_dir / "work-items/18/runs/claude/r/state.json"
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps(dict(state, ticket="18")))
+        self.runs.append(run_of(dict(state, ticket="18")))
+        self.scan("1", {"18": {"state": "done", "outcome": "failed", "runId": "r"}})
         run = night_report.live(self.run_dir)["tickets"][0]["run"]
         self.assertEqual((run["status"], run["durationMs"]), ("ABORTED", 300000))
 
@@ -485,15 +613,16 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(view["outcome"], {"phase": "tests", "reason": "3 tests failed"})
         self.assertIsNone(night_report.run_view(dict(state, status="STOPPED"))["outcome"])
 
-    def test_cost_counts_root_runs_once_at_their_latest_line(self):
-        lines = [
-            {"runId": "a", "costUsd": 1.0},
-            {"runId": "a", "costUsd": 2.5},
-            {"runId": "b", "parentRunId": "a", "costUsd": 9.0},
-            {"runId": "c", "costUsd": 0.5},
+    def test_cost_counts_root_runs_only(self):
+        self.runs = [
+            run_of({"runId": "a"}, cost=2.5),
+            run_of({"runId": "b", "parentRunId": "a"}, cost=9.0),
+            run_of({"runId": "c"}, cost=0.5),
+            run_of({"runId": "d"}),
         ]
-        (self.run_dir / "pipeline-history/runs.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\nnot json\n")
-        self.assertEqual(night_report.cost_usd(self.run_dir), 3.0)
+        self.save()
+        self.assertEqual(night_report.cost_usd(night_report.read_bundle(self.run_dir / ".lance-nuit/runs-bundle.json")), 3.0)
+        self.assertIsNone(night_report.cost_usd(night_report.read_bundle(self.run_dir / "absent.json")))
 
 
 if __name__ == "__main__":

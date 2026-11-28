@@ -96,11 +96,18 @@ class PublisherTests(unittest.TestCase):
 
     def bring_back(self):
         self.vm_git("bundle", "create", "--quiet", str(self.run_dir / "out.bundle"), "--branches=nuit/*", "^main")
-        scans = self.run_dir / "pipeline-history" / "scans"
-        scans.mkdir(parents=True, exist_ok=True)
         tickets = {ticket: {"state": "done", "outcome": outcome} for ticket, outcome in self.outcomes.items()}
-        (scans / "20261114T010000000Z-claude-abcd1234.json").write_text(
-            json.dumps({"version": 1, "project": "owner/repo", "tickets": tickets}))
+        self.write_bundle([("20261114T010000000Z-claude-abcd1234",
+                            {"version": 1, "project": "owner/repo", "startedAt": "2026-11-14T01:00:00Z",
+                             "tickets": tickets})])
+
+    def write_bundle(self, scans):
+        bundle = self.run_dir / ".lance-nuit" / "runs-bundle.json"
+        bundle.parent.mkdir(exist_ok=True)
+        bundle.write_text(json.dumps({
+            "format": "lance-nuit.runs-bundle", "version": 1, "exportedAt": "2026-11-14T07:00:00Z", "runs": [],
+            "scans": [{"scanId": scan_id, "projectRoot": "/srv/project", "projectName": "project", "record": record}
+                      for scan_id, record in scans]}))
 
     def publish(self, *args, **environment):
         return subprocess.run(
@@ -220,6 +227,29 @@ class PublisherTests(unittest.TestCase):
             env=self.env, capture_output=True, text=True, timeout=60)
         self.assertIn("SKIPPED", result.stdout)
         self.assertEqual(self.remote_tip("19"), "")
+
+    def test_a_later_scan_has_the_last_word_whatever_the_bundle_order(self):
+        self.branch("19", ("fix", {"src/a.php": "x\n"}))
+        self.bring_back()
+        done = {"19": {"state": "done", "outcome": "fixed"}}
+        failed = {"19": {"state": "done", "outcome": "failed"}}
+        self.write_bundle([
+            ("20261114T030000000Z-claude-2", {"project": "owner/repo", "startedAt": "2026-11-14T03:00:00Z", "tickets": failed}),
+            ("20261114T010000000Z-claude-1", {"project": "owner/repo", "startedAt": "2026-11-14T01:00:00Z", "tickets": done}),
+        ])
+        result = self.publish("--dry-run")
+        self.assertIn("scan outcome is failed", result.stdout)
+
+    def test_an_unreadable_runs_bundle_publishes_nothing(self):
+        self.branch("19", ("fix", {"src/a.php": "x\n"}))
+        self.bring_back()
+        bundle = self.run_dir / ".lance-nuit" / "runs-bundle.json"
+        for content in ('{"format": "lance-nuit.runs-bundle", "version": 2, "scans": []}', "NaN", "{"):
+            with self.subTest(content=content):
+                bundle.write_text(content)
+                result = self.publish()
+                self.assertIn("ticket settled in no scan record", result.stdout)
+                self.assertEqual(self.remote_tip("19"), "")
 
     def test_dry_run_validates_without_writing_to_the_forge(self):
         self.branch("19", ("fix", {"src/a.php": "x\n"}))
