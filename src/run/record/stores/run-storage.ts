@@ -12,7 +12,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { kitPath, TICKETLESS_RUNS_DIR } from "../../../shared/env/kit-layout.js";
 import { defaultIsAlive, processStartToken } from "../../../shared/env/lock.js";
 import { DEFAULT_SPEC_PATH, resolveTicketDir } from "../../../shared/env/tickets.js";
@@ -23,19 +23,23 @@ import { log } from "../../../shared/runtime/logging.js";
 import {
   ancestorRunLocks,
   claimRunLock,
+  listRunRows,
   markLatest,
   type RunLockHolder,
   type RunLockRow,
+  type RunRowFilter,
   readRunLock,
   releaseRunLock,
+  resolveRunsDbPath,
   setRunOrigin,
   withRunsDb,
 } from "../../db/index.js";
+import type { RunJournalEvent } from "../../journal.js";
 import type { RunStateStore } from "../../storage-ports.js";
 import { runMetrics } from "../run-metrics.js";
 import { isPersistedRunResumable } from "../run-predicates.js";
 import { describeRunSnapshotProblem, type InvalidRunSnapshotDiagnostic } from "../run-snapshot.js";
-import { SqliteRunStore, type SqliteRunStoreOptions, type StoredRun } from "./sqlite-run-store.js";
+import { readStoredRow, SqliteRunStore, type SqliteRunStoreOptions, type StoredRun } from "./sqlite-run-store.js";
 
 export const RUNS_DIRECTORY = "runs";
 
@@ -192,6 +196,46 @@ export function isRunHeld(runId: string): boolean {
 /** Record who started or resumed the run; `false` when the run is not stored. */
 export function recordOriginOf(runId: string, origin: string, env?: NodeJS.ProcessEnv): boolean {
   return withRunsDb({ env }, (db) => setRunOrigin(db, runId, origin));
+}
+
+/** A stored run with what a reader outside its project needs beside it. */
+export interface RecordedRow {
+  stored: StoredRun;
+  origin: string | null;
+  parentRunId: string | null;
+  /** A live process other than this one holds the run or an ancestor. */
+  held: boolean;
+  events: RunJournalEvent[];
+}
+
+/** Runs of every project matching `filter`, most recently updated first, read
+ *  on one connection; a row whose snapshot is unreadable is left out. Reading
+ *  never creates the database: a machine that never ran anything has no runs. */
+export function listRecordedRows(filter: Pick<RunRowFilter, "runId" | "origin">): RecordedRow[] {
+  const path = resolveRunsDbPath();
+  if (!path || (path !== ":memory:" && !existsSync(path))) return [];
+  return withRunsDb({ path, readonly: path !== ":memory:" }, (db) => {
+    const journal = new SqliteRunStore({ db });
+    return listRunRows(db, filter).flatMap((row) => {
+      const read = readStoredRow(row);
+      if (read.kind !== "valid") return [];
+      return [
+        {
+          stored: read.run,
+          origin: row.origin,
+          parentRunId: row.parentRunId,
+          held: ancestorRunLocks(db, row.runId).some(isLiveForeignHolder),
+          events: journal.read(row.runId),
+        },
+      ];
+    });
+  });
+}
+
+/** The work item whose `runs/<pipeline>/<runId>` holds `logDir`, if any. */
+export function workItemDirOfLogDir(logDir: string): string | undefined {
+  const runsDir = dirname(dirname(logDir));
+  return logDir !== "" && basename(runsDir) === RUNS_DIRECTORY ? dirname(runsDir) : undefined;
 }
 
 /** Make `runId` the run the next invocation of its pipeline selects. */

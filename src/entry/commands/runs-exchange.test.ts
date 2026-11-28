@@ -46,13 +46,14 @@ function projectWithRun(): { project: string; runId: string } {
   return { project, runId };
 }
 
-function silenced<T>(action: () => T): { result: T; stdout: string; stderr: string } {
+async function silenced<T>(action: () => T | Promise<T>): Promise<{ result: T; stdout: string; stderr: string }> {
   const out = process.stdout.write;
   const err = process.stderr.write;
   let stdout = "";
   let stderr = "";
-  process.stdout.write = ((chunk: string) => {
+  process.stdout.write = ((chunk: string, done?: () => void) => {
     stdout += chunk;
+    done?.();
     return true;
   }) as typeof process.stdout.write;
   process.stderr.write = ((chunk: string) => {
@@ -60,7 +61,8 @@ function silenced<T>(action: () => T): { result: T; stdout: string; stderr: stri
     return true;
   }) as typeof process.stderr.write;
   try {
-    return { result: action(), stdout, stderr };
+    const result = await action();
+    return { result, stdout, stderr };
   } finally {
     process.stdout.write = out;
     process.stderr.write = err;
@@ -68,19 +70,19 @@ function silenced<T>(action: () => T): { result: T; stdout: string; stderr: stri
 }
 
 function runCommand(command: typeof exportRunsCommand, argv: string[]) {
-  return silenced(() => command.run(parseRunnerArgs(argv), environment) as number);
+  return silenced(() => command.run(parseRunnerArgs(argv), environment));
 }
 
-test("the night VM's forms: export a project to a file, import it under the host's run directory", () => {
+test("the night VM's forms: export a project to a file, import it under the host's run directory", async () => {
   const { project, runId } = projectWithRun();
   const bundleFile = join(tempDir("lancenuit-bundle-"), "runs-bundle.json");
-  const exported = runCommand(exportRunsCommand, ["--export-runs", "--project", project, "--out", bundleFile]);
+  const exported = await runCommand(exportRunsCommand, ["--export-runs", "--project", project, "--out", bundleFile]);
   expect(exported.result).toBe(0);
   expect(exported.stdout).toBe("");
   forgetRun(runId);
 
   const runDir = tempDir("lancenuit-night-run-");
-  const imported = runCommand(importRunsCommand, [
+  const imported = await runCommand(importRunsCommand, [
     "--import-runs",
     bundleFile,
     "--remap-project",
@@ -97,17 +99,17 @@ test("the night VM's forms: export a project to a file, import it under the host
   expect(JSON.parse(row?.stateJson ?? "{}").cwd).toBe(runDir);
 });
 
-test("export-runs without --out writes the bundle to stdout", () => {
+test("export-runs without --out writes the bundle to stdout", async () => {
   const { project, runId } = projectWithRun();
-  const { result, stdout } = runCommand(exportRunsCommand, ["--export-runs", "--project", project]);
+  const { result, stdout } = await runCommand(exportRunsCommand, ["--export-runs", "--project", project]);
   expect(result).toBe(0);
   expect(JSON.parse(stdout).runs.map((run: { runId: string }) => run.runId)).toEqual([runId]);
 });
 
-test("an imported run's figures come from its snapshot, not from the bundle", () => {
+test("an imported run's figures come from its snapshot, not from the bundle", async () => {
   const { project, runId } = projectWithRun();
   const file = join(tempDir("lancenuit-bundle-"), "bundle.json");
-  runCommand(exportRunsCommand, ["--export-runs", "--project", project, "--out", file]);
+  await runCommand(exportRunsCommand, ["--export-runs", "--project", project, "--out", file]);
   const bundle = JSON.parse(readFileSync(file, "utf-8"));
   bundle.runs[0].metrics.costUsd = 999;
   writeFileSync(file, JSON.stringify(bundle));
@@ -117,11 +119,11 @@ test("an imported run's figures come from its snapshot, not from the bundle", ()
   expect(readRunRowOf(runId)?.metrics.costUsd).toBe(2);
 });
 
-test("a bundle holding one invalid snapshot imports nothing", () => {
+test("a bundle holding one invalid snapshot imports nothing", async () => {
   const first = projectWithRun();
   const second = projectWithRun();
   const file = join(tempDir("lancenuit-bundle-"), "bundle.json");
-  runCommand(exportRunsCommand, [
+  await runCommand(exportRunsCommand, [
     "--export-runs",
     "--project",
     first.project,
@@ -137,21 +139,21 @@ test("a bundle holding one invalid snapshot imports nothing", () => {
   forgetRun(first.runId);
   forgetRun(second.runId);
 
-  const { result, stderr } = runCommand(importRunsCommand, ["--import-runs", file]);
+  const { result, stderr } = await runCommand(importRunsCommand, ["--import-runs", file]);
   expect(result).toBe(1);
   expect(stderr).toContain("snapshot rejected");
   expect(readRunRowOf(first.runId)).toBeNull();
   expect(readRunRowOf(second.runId)).toBeNull();
 });
 
-test("import-runs refuses a missing file", () => {
-  const { result, stderr } = runCommand(importRunsCommand, ["--import-runs", "/nonexistent/bundle.json"]);
+test("import-runs refuses a missing file", async () => {
+  const { result, stderr } = await runCommand(importRunsCommand, ["--import-runs", "/nonexistent/bundle.json"]);
   expect(result).toBe(1);
   expect(stderr).toContain("import-runs:");
 });
 
-test("export-runs refuses a --since that is not a date", () => {
-  expect(runCommand(exportRunsCommand, ["--export-runs", "--since", "30d"]).result).toBe(1);
+test("export-runs refuses a --since that is not a date", async () => {
+  expect((await runCommand(exportRunsCommand, ["--export-runs", "--since", "30d"])).result).toBe(1);
 });
 
 test("parseProjectRemap splits on the first = and refuses a missing side", () => {

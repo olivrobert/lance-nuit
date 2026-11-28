@@ -2,7 +2,7 @@
 
 Source of truth: the `FLAGS` registry in `entry/cli-options.ts`, which drives the
 parser (`entry/cli/parse.ts`) and `runner --help`. The `pipeline` wrapper maps `run`, `single`, `inspect`, `logs`,
-`clean`, `worktree clean`, `stats`, `export-runs`, `import-runs`, `migrate-runs`, `typecheck`, `lint`, `create`, `approve`, `reject`, `close`, `reopen`, and `list` to these
+`clean`, `worktree clean`, `stats`, `export-runs`, `import-runs`, `migrate-runs`, `runs`, `typecheck`, `lint`, `create`, `approve`, `reject`, `close`, `reopen`, and `list` to these
 flags.
 
 | Option | Alias | Description |
@@ -58,6 +58,9 @@ flags.
 | `--migrate-runs` | | Internal form of `lancenuit migrate-runs`: import the runs recorded in files before the runs database. See [Importing the former run files](persistence.md#importing-the-former-run-files) |
 | `--root <dir>` | | With `migrate-runs`, a directory searched for projects (a directory holding `.lance-nuit/`, four levels deep at most); repeatable. Default: the current directory |
 | `--dry-run` | | With `migrate-runs`, report what would be imported without writing anything |
+| `--runs` | | Internal form of `lancenuit runs`: print the runs of the runs database in the versioned shape of [the run list](read-api.md#run-list-for-applications). Requires `--json`; `--run <runId>` keeps one run |
+| `--origin <name>` | | With `runs`, keep the runs this origin (`LANCENUIT_ORIGIN`) last started or resumed |
+| `--json` | | With `runs`, print JSON, the only output it has |
 | `--create` | | Create a project/shared pipeline; normally use `lancenuit create <name>` |
 | `--command <command>` | | Bash command for `--create`; required by, and only by, a template that runs one |
 | `--template <id>` | | Starting point for `--create`: `bash` (default), `checked`, `agent`, `review`, `work-item` |
@@ -81,6 +84,7 @@ lancenuit stats --failures --limit 20
 lancenuit export-runs --project /srv/project --out /tmp/runs-bundle.json
 lancenuit import-runs /tmp/runs-bundle.json --remap-project /srv/project=$HOME/night/run-42
 lancenuit migrate-runs --root ~/app --root ~/www --dry-run
+lancenuit runs --json --origin chief:thread-42
 lancenuit lint -p release
 lancenuit types install
 lancenuit create release --command 'make release-check'

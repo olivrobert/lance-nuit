@@ -21,7 +21,7 @@ export {
   withRunsDb,
   writeStoredScan,
 } from "./db/index.js";
-export type { RawJournalEvent, RunJournalCounts, RunJournalEvent, RunJournalKnownEvent } from "./journal.js";
+export type { RawJournalEvent, RunJournalCounts, RunJournalKnownEvent } from "./journal.js";
 export type {
   PersistedAttempt,
   PersistedPipelineChildRef,
@@ -45,6 +45,7 @@ export type {
   RunEndingKind,
   RunJournalReport,
   RunOutcome,
+  RecordedRun,
   RunRead,
   RunScope,
   RunSpend,
@@ -98,7 +99,9 @@ export {
   latestRunHolder,
   ledgerStops,
   listWorkItemLatestRuns,
+  listRecordedRuns,
   listWorkItemRootRuns,
+  runPausesOf,
   logicalAttemptLogPath,
   matchesStepSelector,
   measuredTokens,

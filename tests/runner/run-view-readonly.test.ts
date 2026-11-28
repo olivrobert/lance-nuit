@@ -289,6 +289,8 @@ const HANDED_OUT: Record<string, string[]> = {
   readListedRun: RUN_COPY,
   listWorkItemLatestRuns: RUN_COPY,
   listWorkItemRootRuns: RUN_COPY,
+  RecordedRun: RUN_COPY,
+  listRecordedRuns: RUN_COPY,
   readChildRun: RUN_COPY,
   // A snapshot file written before the runs database, parsed for `migrate-runs`.
   RunSnapshotDiagnostic: RUN_COPY,

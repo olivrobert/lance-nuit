@@ -12,6 +12,14 @@ import { type BuildPipelineContextOptions, buildPipelineContext } from "../../de
  */
 export { errorMessage } from "../../shared/lib/errors.js";
 
+/** Resolves once stdout has taken `text`: the runner exits as soon as a command
+ *  returns, which cuts a piped output short at the pipe's buffer size. */
+export function writeStdout(text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
 /**
  * A context carrying the providers a run in the same project works with. The
  * registries are composed from the configuration the context freezes, so the

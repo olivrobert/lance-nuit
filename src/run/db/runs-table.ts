@@ -96,6 +96,8 @@ export interface RunRowFilter {
   readonly projectRoot?: string;
   readonly ticket?: string | null;
   readonly pipeline?: string;
+  readonly runId?: string;
+  readonly origin?: string;
   readonly rootsOnly?: boolean;
   readonly includeHistoryOnly?: boolean;
 }
@@ -319,6 +321,14 @@ export function listRunRows(db: Database, filter: RunRowFilter = {}): RunRow[] {
   if (filter.pipeline !== undefined) {
     clauses.push("pipeline = ?");
     params.push(filter.pipeline);
+  }
+  if (filter.runId !== undefined) {
+    clauses.push("run_id = ?");
+    params.push(filter.runId);
+  }
+  if (filter.origin !== undefined) {
+    clauses.push("origin = ?");
+    params.push(filter.origin);
   }
   if (filter.rootsOnly) clauses.push("(parent_run_id IS NULL OR parent_run_id = '')");
   if (!filter.includeHistoryOnly) clauses.push("history_only = 0");

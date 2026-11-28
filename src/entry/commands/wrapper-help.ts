@@ -114,6 +114,12 @@ export const WRAPPER_COMMANDS: readonly WrapperCommand[] = [
     desc: "Import the runs recorded in files before the runs database; the files are left in place.",
   },
   {
+    verb: "runs",
+    flag: "--runs",
+    usage: "runs --json [--origin <name>] [--run <runId>]",
+    desc: "Print the runs of the runs database as versioned JSON, for an application that reads them.",
+  },
+  {
     verb: "ui",
     flag: "--ui",
     usage: "ui [--port <n>]",

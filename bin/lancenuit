@@ -133,6 +133,9 @@ case "$VERB" in
   migrate-runs)
     exec "$RUNNER_BIN" "$RUNNER_ENTRY" --migrate-runs "$@"
     ;;
+  runs)
+    exec "$RUNNER_BIN" "$RUNNER_ENTRY" --runs "$@"
+    ;;
   ui)
     exec "$RUNNER_BIN" "$RUNNER_ENTRY" --ui "$@"
     ;;

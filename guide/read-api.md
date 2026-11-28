@@ -176,3 +176,59 @@ Nothing is cached: each request reads the run snapshot of every root run of the
 listed projects, and `limit` only cuts the answer once every run is read. The
 cost grows with the number of runs on disk, not with `limit`. Poll at the pace
 you need; the dashboard itself reads every 15 seconds.
+
+## Run list for applications
+
+An application that launches runs (with `LANCENUIT_ORIGIN` in their
+environment, see [kit paths](kit-paths.md)) finds them again with a
+command, without `lancenuit ui` running and without reading the runs database,
+whose schema is not a contract:
+
+```bash
+lancenuit runs --json --origin chief:thread-42
+lancenuit runs --json --origin chief:thread-42 --run 20261128T091500.000Z-dev-3f9a1c
+```
+
+It prints one JSON document, `RunList` in `src/contracts/runs.ts` (exported by
+`lance-nuit/contracts`), on stdout:
+
+```json
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-28T09:30:00.000Z",
+  "runs": [
+    {
+      "runId": "20261128T091500.000Z-dev-3f9a1c",
+      "projectRoot": "/home/me/shop",
+      "ticket": "SHOP-12",
+      "pipeline": "dev",
+      "origin": "chief:thread-42",
+      "effectiveStatus": "STOPPED",
+      "interrupted": false,
+      "held": false,
+      "logDir": "/home/me/shop/.lance-nuit/work-items/SHOP-12/runs/dev/20261128T091500.000Z-dev-3f9a1c",
+      "ticketDir": "/home/me/shop/.lance-nuit/work-items/SHOP-12",
+      "createdAt": "2026-11-28T09:15:00.000Z",
+      "updatedAt": "2026-11-28T09:28:00.000Z",
+      "pauses": [{ "stoppedAt": "2026-11-28T09:28:00.000Z", "reason": "needs a decision" }],
+      "snapshot": { "schemaVersion": 2, "steps": [] }
+    }
+  ]
+}
+```
+
+- `effectiveStatus` is the status `lancenuit run` would judge: a snapshot
+  without a verdict that no live process holds is `ABORTED` with
+  `interrupted: true`. `held` says whether a live process, or the one running
+  its parent, holds the run now.
+- `pauses` are the waits for a human, from the journal, as the dashboard's Run
+  tab draws them.
+- `logDir` holds `feed.jsonl` and `steps/<step>/attempt-<NNN>/output.log`;
+  `ticketDir` holds `artifacts/`. A run without a ticket has no `ticketDir`.
+- `snapshot` is the run snapshot as recorded ([persistence](persistence.md#run-snapshots-and-resume)):
+  steps, attempts, usage, children, outcome. A step still `running` in an
+  `interrupted` run reads as `aborted`.
+- The compatibility rules are those of the API above: fields may be added
+  within version 1; a new snapshot schema version is a new version of the list.
+- Without `--origin` or `--run`, every run of every project is listed; reading
+  never creates the database.

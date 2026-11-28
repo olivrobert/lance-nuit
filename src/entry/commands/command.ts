@@ -14,6 +14,7 @@ import { lintConfigCommand } from "./lint-config.js";
 import { lintPipelineCommand } from "./lint-pipeline.js";
 import { migrateRunsCommand } from "./migrate-runs.js";
 import { exportRunsCommand, importRunsCommand } from "./runs-exchange.js";
+import { runsListCommand } from "./runs-list.js";
 import { statsCommand } from "./stats.js";
 import { typecheckCommand } from "./typecheck.js";
 import { typesInstallCommand } from "./types-install.js";
@@ -64,6 +65,7 @@ export const COMMANDS: RunnerCommand[] = [
   exportRunsCommand,
   importRunsCommand,
   migrateRunsCommand,
+  runsListCommand,
   uiCommand,
   worktreeCleanCommand,
 ];

@@ -87,6 +87,14 @@ export type {
 } from "./registry.js";
 export { WorkItemGatewayRegistry } from "./registry.js";
 export type {
+  ListedRun,
+  ListedRunPause,
+  ListedRunSnapshot,
+  ListedRunStatus,
+  RunList,
+} from "./runs.js";
+export { RUN_LIST_SCHEMA_VERSION } from "./runs.js";
+export type {
   Verdict,
   VerdictDetails,
 } from "./verdict.js";

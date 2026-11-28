@@ -41,6 +41,8 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
     exportRuns: false,
     importRuns: false,
     migrateRuns: false,
+    runsList: false,
+    json: false,
     dryRun: false,
     typecheck: false,
     typesInstall: false,
@@ -166,7 +168,7 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
   if (args.step && !args.inspect && !args.logs) {
     throw new CliError("--step is only valid with --inspect or --logs.");
   }
-  if (args.runId && !args.ticket) {
+  if (args.runId && !args.ticket && !args.runsList) {
     throw new CliError("Option --run requires a ticket.");
   }
   // A ceiling only means something for a run: silently ignoring it on an
@@ -285,8 +287,14 @@ function checkRunsDatabaseCommands(args: RunnerArgs): void {
   if ((args.roots || args.dryRun) && !args.migrateRuns) {
     throw new CliError("--root and --dry-run require migrate-runs.");
   }
-  if ([args.exportRuns, args.importRuns, args.migrateRuns].filter(Boolean).length > 1) {
-    throw new CliError("export-runs, import-runs, and migrate-runs are mutually exclusive.");
+  if ((args.origin !== undefined || args.json) && !args.runsList) {
+    throw new CliError("--origin and --json require runs.");
+  }
+  if ([args.exportRuns, args.importRuns, args.migrateRuns, args.runsList].filter(Boolean).length > 1) {
+    throw new CliError("export-runs, import-runs, migrate-runs, and runs are mutually exclusive.");
+  }
+  if (args.runsList && (args.ticket || args.fresh)) {
+    throw new CliError("runs does not take a positional argument or --fresh.");
   }
   if (args.importRuns && !args.ticket) {
     throw new CliError("import-runs requires the bundle file to import.");

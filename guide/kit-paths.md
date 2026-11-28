@@ -73,8 +73,10 @@ projects, `<user kit>/runs.sqlite`. `$LANCENUIT_DB` sets another path, and
 **Run origins.** When the caller's environment carries `LANCENUIT_ORIGIN` (a
 plain name such as `chief:<thread id>`), every run it starts or resumes stores it
 in the `origin` column of its row in the runs database. An app that launched
-runs queries that column, whatever the project or `specPath`; the row's `log_dir`
-is the physical path of the run directory (symlinks resolved, so it outlives a
+runs finds them with `lancenuit runs --json --origin <name>`, whatever the
+project or `specPath`, and never reads the database itself (see
+[the run list](read-api.md#run-list-for-applications)); each run's `logDir` is
+the physical path of the run directory (symlinks resolved, so it outlives a
 cleaned `--worktree`). The last caller wins; a caller without the variable leaves
 the origin as it was. `export-runs` and `import-runs` carry it with the run.
 

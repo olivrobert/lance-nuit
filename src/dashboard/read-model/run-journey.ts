@@ -10,56 +10,15 @@
 // Like a step opened from the timeline, this read parses the whole journal: the
 // Run tab asks for it while it is shown, the item's poll never does.
 
-import type { RunJournalEvent } from "../../run/index.js";
-import { readRunHistory } from "../../run/index.js";
+import { readRunHistory, runPausesOf } from "../../run/index.js";
 import { runTreePath } from "./explorer.js";
 import type { ReadModelOptions } from "./projects.js";
 import { resolveRun } from "./runs.js";
 import { attemptView } from "./step-detail.js";
-import type { RunJourney, RunJourneyAttempt, RunPause } from "./types.js";
+import type { RunJourney, RunJourneyAttempt } from "./types.js";
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function decisionOf(value: unknown): RunPause["decision"] {
-  return value === "approved" || value === "rejected" ? value : undefined;
-}
-
-/**
- * Pauses of the run, in journal order.
- *
- * A pause runs from the last line before a `run.resumed` to that resume, so a
- * runner that died without writing `run.stopped` still shows its gap: the
- * opening journals `run.resumed` before the attempts it settles and the
- * authorization it records, so these never shorten the pause. The decision a
- * resume carries is journaled after that opening, before any step runs; one
- * found once a step started belongs to no pause.
- */
-function pausesOf(events: readonly RunJournalEvent[]): RunPause[] {
-  const pauses: RunPause[] = [];
-  let lastTs: string | undefined;
-  let stopReason: string | undefined;
-  let resumed: RunPause | undefined;
-  for (const event of events) {
-    const ts = text(event.ts);
-    if (event.type === "run.resumed" && lastTs && ts) {
-      resumed = { stoppedAt: lastTs, resumedAt: ts, ...(stopReason ? { reason: stopReason } : {}) };
-      pauses.push(resumed);
-      stopReason = undefined;
-    } else if (event.type === "run.stopped") {
-      stopReason = text(event.reason);
-    } else if (event.type === "decision.recorded" && resumed) {
-      const decision = decisionOf(event.decision);
-      if (decision) resumed.decision = decision;
-    } else if (event.type.startsWith("step.") && event.type !== "step.attempt.finished") {
-      resumed = undefined;
-    }
-    if (ts) lastTs = ts;
-  }
-  // A run stopped and not resumed yet is waiting now: the pause has no end.
-  if (stopReason && lastTs) pauses.push({ stoppedAt: lastTs, reason: stopReason });
-  return pauses;
 }
 
 /** The model the attempts spent the most on, from the figures each one settled. */
@@ -105,6 +64,6 @@ export function readRunJourney(
     ...(typeof state.max_cost_usd === "number" ? { maxCostUsd: state.max_cost_usd } : {}),
     ...(mainModel ? { mainModel } : {}),
     attempts,
-    pauses: pausesOf(history.events),
+    pauses: runPausesOf(history.events),
   };
 }

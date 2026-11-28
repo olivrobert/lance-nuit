@@ -116,6 +116,12 @@ export interface RunnerArgs {
   roots?: string[];
   /** With --migrate-runs, report what would be imported without writing. */
   dryRun: boolean;
+  /** Print the runs of the runs database as versioned JSON, then exit. */
+  runsList: boolean;
+  /** With --runs, keep the runs this origin last started or resumed. */
+  origin?: string;
+  /** With --runs, print JSON (the only output it has). */
+  json: boolean;
   /** Serve the local dashboard until interrupted, then exit. */
   ui: boolean;
   /** With --ui, the TCP port to bind on 127.0.0.1. `0` asks the kernel for a
@@ -451,6 +457,20 @@ export const FLAGS: FlagSpec[] = [
     kind: "boolean",
     desc: "With migrate-runs, report what would be imported without writing anything.",
   },
+  {
+    long: "--runs",
+    key: "runsList",
+    kind: "boolean",
+    hidden: true,
+    desc: "Print the runs as versioned JSON (`lancenuit runs --json`).",
+  },
+  {
+    long: "--origin",
+    key: "origin",
+    kind: "string",
+    desc: "With runs, keep the runs this origin (LANCENUIT_ORIGIN) last started or resumed.",
+  },
+  { long: "--json", key: "json", kind: "boolean", desc: "With runs, print JSON: the only output it has." },
   { long: "--logs-only", key: "logsOnly", kind: "boolean", desc: "With --clean, remove only step log files." },
   { long: "--older-than", key: "olderThan", kind: "string", desc: "Minimum age for --clean (e.g. 30d, 12h)." },
   {

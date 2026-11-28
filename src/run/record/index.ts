@@ -95,7 +95,9 @@ export {
   hasWorkItemRuns,
   lastFeedEvent,
   listWorkItemLatestRuns,
+  listRecordedRuns,
   listWorkItemRootRuns,
+  type RecordedRun,
   type RunHistory,
   type RunRead,
   readChildRun,
@@ -104,6 +106,7 @@ export {
   readRun,
   readRunHistory,
 } from "./run-read.js";
+export { type JournalPause, runPausesOf } from "./run-pauses.js";
 export {
   discardedResumeNotice,
   type ExplicitRunSelection,

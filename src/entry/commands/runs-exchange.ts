@@ -31,7 +31,7 @@ import {
 import { writeFileAtomic } from "../../shared/lib/atomic-write.js";
 import { log } from "../../shared/runtime/logging.js";
 import type { RunnerCommand } from "./runner-command.js";
-import { errorMessage } from "./shared.js";
+import { errorMessage, writeStdout } from "./shared.js";
 
 type ExportRunsArgs = Pick<RunnerArgs, "projects" | "since" | "out">;
 type ImportRunsArgs = Pick<RunnerArgs, "ticket" | "remapProjects">;
@@ -108,7 +108,7 @@ export const exportRunsCommand: RunnerCommand = {
   key: "exportRuns",
   label: "lancenuit export-runs",
   desc: "Write the runs, journals and scans of the database as a JSON bundle (--project / --since / --out).",
-  run(args: ExportRunsArgs): number {
+  async run(args: ExportRunsArgs): Promise<number> {
     if (args.since !== undefined && !Number.isFinite(Date.parse(args.since))) {
       log(`--since: expected an ISO date or instant (received: ${args.since})`);
       return 1;
@@ -120,7 +120,7 @@ export const exportRunsCommand: RunnerCommand = {
       });
       const text = serializeRunsBundle(bundle);
       if (args.out) writeFileAtomic(resolve(args.out), text);
-      else process.stdout.write(text);
+      else await writeStdout(text);
       log(`exported runs: ${bundle.runs.length}, scans: ${bundle.scans.length}`);
       return 0;
     } catch (error) {

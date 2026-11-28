@@ -14,9 +14,17 @@ import type { PersistedAttempt, PersistedRun } from "../persisted.js";
 import type { RunStateSnapshot } from "../storage-ports.js";
 import type { RunClosure } from "./closure.js";
 import { readRunEvents } from "./run-journal.js";
+import { type JournalPause, runPausesOf } from "./run-pauses.js";
 import { type EffectiveRunStatus, effectiveStatus } from "./run-status.js";
 import { readFeedTailAt } from "./stores/file-run-event-store.js";
-import { isRunHeld, type RunsLocation, runStoreAt, runsLocationOf } from "./stores/run-storage.js";
+import {
+  isRunHeld,
+  listRecordedRows,
+  type RunsLocation,
+  runStoreAt,
+  runsLocationOf,
+  workItemDirOfLogDir,
+} from "./stores/run-storage.js";
 import type { StoredRun } from "./stores/sqlite-run-store.js";
 
 /** A run as every reader sees it. */
@@ -43,9 +51,8 @@ interface ReadableRun {
   closure?: RunClosure;
 }
 
-/** `holdable` is false for a snapshot no process can hold (one a foreign store listed). */
-function runReadOf(run: ReadableRun, holdable: boolean): RunRead {
-  const { status, interrupted } = effectiveStatus(run.state, () => holdable && isRunHeld(run.runId));
+function runReadOf(run: ReadableRun, holderAlive: () => boolean): RunRead {
+  const { status, interrupted } = effectiveStatus(run.state, holderAlive);
   return {
     runId: run.runId,
     pipeline: run.state.pipeline,
@@ -61,7 +68,37 @@ function runReadOf(run: ReadableRun, holdable: boolean): RunRead {
 
 /** A run the runs database stores, read like every other. */
 export function readStoredRun(stored: StoredRun): RunRead {
-  return runReadOf(stored, true);
+  return runReadOf(stored, () => isRunHeld(stored.runId));
+}
+
+/** A run read from outside its project: who launched it, and whether a live
+ *  process holds it now. */
+export interface RecordedRun extends RunRead {
+  readonly projectRoot: string;
+  readonly parentRunId?: string;
+  readonly origin?: string;
+  readonly held: boolean;
+  /** The work item of a run with a ticket. */
+  readonly workItemDir?: string;
+  readonly pauses: JournalPause[];
+}
+
+/** Runs of every project, by run id and/or by the origin that last launched
+ *  them, most recently updated first. */
+export function listRecordedRuns(filter: { runId?: string; origin?: string }): RecordedRun[] {
+  return listRecordedRows(filter).map(({ stored, origin, parentRunId, held, events }) => {
+    const read = runReadOf(stored, () => held);
+    const workItemDir = read.ticket !== undefined ? workItemDirOfLogDir(read.logDir) : undefined;
+    return {
+      ...read,
+      projectRoot: stored.projectRoot,
+      ...(parentRunId ? { parentRunId } : {}),
+      ...(origin ? { origin } : {}),
+      held,
+      ...(workItemDir ? { workItemDir } : {}),
+      pauses: runPausesOf(events),
+    };
+  });
 }
 
 function updatedMs(state: PersistedRun): number {
@@ -93,7 +130,7 @@ export function readListedRun(listed: RunStateSnapshot, _location: RunsLocation)
   const runId = listed.state.runId && listed.state.runId.length > 0 ? listed.state.runId : basename(logDir);
   return runReadOf(
     { runId, logDir, state: listed.state, ...(listed.closure ? { closure: listed.closure } : {}) },
-    logDir !== "",
+    () => logDir !== "" && isRunHeld(runId),
   );
 }
 
