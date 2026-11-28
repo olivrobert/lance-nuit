@@ -9,8 +9,8 @@
 
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import type { PersistedRun } from "../../run/index.js";
-import { listWorkItemRuns, type RunRead, readRun, type RunsLocation } from "../../run/index.js";
+import type { PersistedRun, RunRead, RunsLocation } from "../../run/index.js";
+import { hasWorkItemRuns, listWorkItemLatestRuns } from "../../run/index.js";
 import { type ProjectEntry, type ReadModelOptions, readProjects, workItemsRoot } from "./projects.js";
 import type { ItemStatus } from "./types.js";
 
@@ -35,20 +35,12 @@ export function directoryNames(dir: string): string[] {
  * rather than as an item of its own.
  */
 export function ticketDirectories(project: ProjectEntry): string[] {
-  const root = workItemsRoot(project);
-  return directoryNames(root).filter((name) => listWorkItemRuns(join(root, name)).length > 0);
-}
-
-function updatedMs(state: PersistedRun): number {
-  const stamp = state.updatedAt ?? state.createdAt;
-  const parsed = stamp ? Date.parse(stamp) : Number.NaN;
-  return Number.isFinite(parsed) ? parsed : 0;
+  const location = runsLocationOfProject(project);
+  return directoryNames(workItemsRoot(project)).filter((name) => hasWorkItemRuns(location, name));
 }
 
 /** A run as the run record reads it, with the pipeline it ran. */
-export interface SelectedRun extends RunRead {
-  pipeline: string;
-}
+export type SelectedRun = RunRead;
 
 /** Where `project` keeps its runs: what the run record needs to tell who holds
  *  a run, a composed child included. */
@@ -59,20 +51,14 @@ export function runsLocationOfProject(project: ProjectEntry): RunsLocation {
 /**
  * Latest run of each pipeline, most recently updated first.
  *
- * Each is read through the run record (`readRun`), so its status is the one the
- * runner would judge — a snapshot without a verdict that no live process holds
- * is an interrupted `ABORTED` run — and its steps are the ones a resume would
- * start from. The dashboard and a later `lancenuit run` agree on what is live.
+ * Each is read through the run record (`listWorkItemLatestRuns`), so its status
+ * is the one the runner would judge — a snapshot without a verdict that no live
+ * process holds is an interrupted `ABORTED` run — and its steps are the ones a
+ * resume would start from. The dashboard and a later `lancenuit run` agree on
+ * what is live.
  */
 export function latestRuns(project: ProjectEntry, ticket: string): SelectedRun[] {
-  const location = runsLocationOfProject(project);
-  const runs: SelectedRun[] = [];
-  for (const { pipeline, latest } of listWorkItemRuns(workItemDirOf(project, ticket))) {
-    if (!latest) continue;
-    const run = readRun(latest, location);
-    if (run) runs.push({ pipeline, ...run });
-  }
-  return runs.sort((a, b) => updatedMs(b.state) - updatedMs(a.state));
+  return listWorkItemLatestRuns(runsLocationOfProject(project), ticket);
 }
 
 /**

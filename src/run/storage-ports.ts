@@ -40,6 +40,7 @@ export interface RunRefInput {
 export interface RunStateSnapshot {
   state: PersistedRun;
   runDir?: string;
+  logDir?: string;
   statePath?: string;
   /** True when the adapter knows this snapshot is the `latest` target. */
   isLatest?: boolean;
@@ -58,18 +59,12 @@ export interface RunStateStore {
   load(runId: string): PersistedRun | null;
   loadLatest(pipeline: string, ticket?: string): PersistedRun | null;
   save(run: PersistedRun): void;
+  /** Optional atomic commit of snapshot + journal events in a single transaction
+   *  (used by transactional stores such as SQLite). Stores that do not implement
+   *  this fall back to `save(run)` followed by `RunEventStore.append`. */
+  saveWithEvents?(run: PersistedRun, events: readonly RunJournalEvent[]): void;
   /** Read extension for multi-pipeline diagnostics. */
   listSnapshots?(ticket?: string, context?: PipelineContext): RunStateSnapshot[];
-  readAt?(runDir: string): PersistedRun | null;
-  saveAt?(run: PersistedRun, runDir: string): void;
-  /** Allocate or resolve a run's technical location. */
-  resolveRunDir?(
-    pipeline: string,
-    ticket?: string,
-    explicitRunDir?: string,
-    fresh?: boolean,
-    context?: PipelineContext,
-  ): string;
 }
 
 /** Journal page returned by paginated reading. */

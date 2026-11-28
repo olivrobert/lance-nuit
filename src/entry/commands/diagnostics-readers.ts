@@ -5,33 +5,32 @@
 
 import { realpathSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
-import { createArtifactRef } from "../../shared/language/artifact-ports.js";
-import type { PipelineContext } from "../../shared/language/context.js";
+import { isPipelineName } from "../../definition/index.js";
 import type { PersistedPipelineChildRef, PersistedRun, PersistedStepState, RunJournalCounts } from "../../run/index.js";
 import {
   createRunRef,
-  isClosureCurrent,
-  readClosureAt,
-  runSpend,
-  type RunLogStore,
-  type RunStateSnapshot,
-  type RunStateStore,
+  createRunStateStore,
   effectiveStepStatus,
   FileRunLogStore,
-  FileRunStateStore,
+  isClosureCurrent,
   matchesStepSelector,
   type RunJournalReport,
+  type RunLogStore,
   type RunRead,
+  type RunStateSnapshot,
+  type RunStateStore,
   type RunsLocation,
   readListedRun,
   readRunJournal,
+  runSpend,
   runsLocationOf,
 } from "../../run/index.js";
+import { createArtifactRef } from "../../shared/language/artifact-ports.js";
+import type { PipelineContext } from "../../shared/language/context.js";
 import { errorMessage } from "../../shared/lib/errors.js";
+import { isPathWithin } from "../../shared/lib/path-safety.js";
 import { gateDecisionStatus, isValidSubjectToken, readLock, stampKey } from "../../work-items/index.js";
 import { formatDuration } from "../output/format.js";
-import { isPathWithin } from "../../shared/lib/path-safety.js";
-import { isPipelineName } from "../../definition/index.js";
 
 type WorkItemLock = ReturnType<typeof readLock>;
 
@@ -45,6 +44,7 @@ export interface DiagnosticsOptions {
  *  for the same run. */
 export interface RunRecord {
   dir: string;
+  readonly logDir: string;
   statePath: string;
   pipeline: string;
   runId: string;
@@ -52,6 +52,7 @@ export interface RunRecord {
   status: RunRead["status"];
   /** No verdict and no live holder: the runner died. `status` is then `ABORTED`. */
   interrupted: boolean;
+  readonly closure?: RunRead["closure"];
   isLatest?: boolean;
   modifiedAt?: number;
 }
@@ -61,7 +62,7 @@ function stateStoreFor(
   ticket: string | undefined,
   options?: DiagnosticsOptions,
 ): RunStateStore {
-  return options?.stateStore ?? new FileRunStateStore({ context, ticket });
+  return options?.stateStore ?? createRunStateStore({ context, ticket });
 }
 
 function logStoreFor(
@@ -88,15 +89,17 @@ function recordsFor(
 }
 
 function toRecord(snapshot: RunStateSnapshot, location: RunsLocation): RunRecord {
-  const { state, status, interrupted } = readListedRun(snapshot, location);
+  const { logDir, state, status, interrupted, closure } = readListedRun(snapshot, location);
   return {
-    dir: snapshot.runDir ?? "",
+    dir: logDir,
+    logDir,
     statePath: snapshot.statePath ?? "",
     pipeline: state.pipeline,
     runId: state.runId!,
     state,
     status,
     interrupted,
+    ...(closure ? { closure } : {}),
     isLatest: snapshot.isLatest,
     modifiedAt: snapshot.modifiedAt,
   };
@@ -239,7 +242,7 @@ function lineageLines(state: PersistedRun): string[] {
 }
 
 function closedLine(record: RunRecord): string {
-  const closure = record.dir ? readClosureAt(record.dir) : undefined;
+  const { closure } = record;
   if (!closure) return "closed: no";
   if (!isClosureCurrent(closure, record.state)) return "closed: no (a closure predates the last write)";
   return `closed: by ${closure.closedBy} on ${closure.closedAt}`;
@@ -531,7 +534,7 @@ export function diagnoseRunJournal(record: RunRecord): RunJournalDiagnostic {
   let report: RunJournalReport;
   let readError: string | undefined;
   try {
-    report = readRunJournal(record.dir);
+    report = readRunJournal({ runId: record.runId, logDir: record.logDir });
   } catch (error) {
     // One unreadable journal must not hide the other runs of the work item.
     report = UNREADABLE_REPORT;

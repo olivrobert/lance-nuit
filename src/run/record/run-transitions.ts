@@ -44,10 +44,10 @@ import type { RunStopState } from "../persisted.js";
 import type { RunStepView, RunView } from "../run.js";
 import type { Run, RunStep } from "./run.js";
 import { writable } from "./run.js";
-import { closeAttempt, journalAttemptClosed } from "./attempt-closure.js";
+import { buildAttemptClosedEvent, closeAttempt } from "./attempt-closure.js";
 import { type CostStop, costStopOf } from "./budget.js";
 import { aggregateControl, sumStepUsage } from "./cost-accounting.js";
-import { appendRunEvent, relativeRunPath } from "./run-journal.js";
+import { makeRunEvent, relativeRunPath, type RunJournalEvent } from "./run-journal.js";
 import { saveRun } from "./run-repository.js";
 import { latestAttemptLog } from "./run-timeline.js";
 import { isResumableStatus } from "./run-status.js";
@@ -101,19 +101,20 @@ export function updateStep(runView: RunView, stepView: RunStepView, status: RunS
   const attemptLog = latestAttemptLog(run, step);
   // A failed step does not decide the run's status: parallel siblings may still
   // be running, and `finalizeRun` derives the verdict once the loop returns.
-  saveRun(run);
   // Unconditional fields, never a conditional spread: excess-property checking
   // does not reach a spread, so a misspelled name would land in the journal.
   // `undefined` is dropped by `JSON.stringify`; the shape on disk is unchanged.
-  appendRunEvent(run, "step.status.changed", {
-    stepId: step.id,
-    status,
-    reason: errors || undefined,
-    logPath: attemptLog ? relativeRunPath(run.run_dir, attemptLog) : undefined,
-    // The journal is the only durable trace of a stop nobody can repair once the
-    // snapshot has been rewritten by a later generation.
-    failCause: step.fail_cause,
-  });
+  saveRun(run, [
+    makeRunEvent(run, "step.status.changed", {
+      stepId: step.id,
+      status,
+      reason: errors || undefined,
+      logPath: attemptLog ? relativeRunPath(run.run_dir, attemptLog) : undefined,
+      // The journal is the only durable trace of a stop nobody can repair once the
+      // snapshot has been rewritten by a later generation.
+      failCause: step.fail_cause,
+    }),
+  ]);
 }
 
 /** What one attempt established about the step it executed. */
@@ -217,18 +218,22 @@ function abortExecutingStep(run: Run, step: RunStep, reason: string, now: string
   return { step, attempt, logPath };
 }
 
-function journalAbortedStep(run: Run, aborted: AbortedStep, reason: string): void {
-  if (aborted.attempt) journalAttemptClosed(run, aborted.step, aborted.attempt);
-  appendRunEvent(run, "step.status.changed", {
-    stepId: aborted.step.id,
-    status: "aborted",
-    reason,
-    logPath: aborted.logPath ?? undefined,
-    // Absent in practice — an interruption is not a cause the step established
-    // — but written unconditionally like every other field of this event, so
-    // the two `step.status.changed` sites keep the same shape.
-    failCause: aborted.step.fail_cause,
-  });
+function abortedStepEvents(run: Run, aborted: AbortedStep, reason: string): RunJournalEvent[] {
+  const events: RunJournalEvent[] = [];
+  if (aborted.attempt) events.push(buildAttemptClosedEvent(run, aborted.step, aborted.attempt));
+  events.push(
+    makeRunEvent(run, "step.status.changed", {
+      stepId: aborted.step.id,
+      status: "aborted",
+      reason,
+      logPath: aborted.logPath ?? undefined,
+      // Absent in practice — an interruption is not a cause the step established
+      // — but written unconditionally like every other field of this event, so
+      // the two `step.status.changed` sites keep the same shape.
+      failCause: aborted.step.fail_cause,
+    }),
+  );
+  return events;
 }
 
 /** Finalize bookkeeping when the process receives SIGINT/SIGTERM. Every step this
@@ -254,9 +259,10 @@ export function abortRun(runView: RunView, signal: "SIGINT" | "SIGTERM"): void {
   };
   run.total_control = aggregateControl(run.steps);
   run.total_usage = sumStepUsage(run.steps);
-  saveRun(run);
-  for (const entry of aborted) journalAbortedStep(run, entry, reason);
-  appendRunEvent(run, "run.aborted", { status: run.status, reason, logPath });
+  saveRun(run, [
+    ...aborted.flatMap((entry) => abortedStepEvents(run, entry, reason)),
+    makeRunEvent(run, "run.aborted", { status: run.status, reason, logPath }),
+  ]);
 }
 
 /**
@@ -286,21 +292,23 @@ export function stopRun(runView: RunView, stepView: RunStepView, reason: string,
   if (run.aborted) return;
   const current = stoppingStep(run);
   if (current && run.steps.indexOf(step) > run.steps.indexOf(current)) return;
+  const logPath = relativeRunPath(run.run_dir, latestAttemptLog(run, step));
   run.stopped_reason = reason;
   run.outcome = {
     phase: step.id,
     reason,
-    logPath: relativeRunPath(run.run_dir, latestAttemptLog(run, step)),
+    logPath,
     resumable: true,
     ...(stop ? { stop } : {}),
   };
-  saveRun(run);
-  appendRunEvent(run, "run.stopped", {
-    phase: step.id,
-    reason,
-    logPath: relativeRunPath(run.run_dir, latestAttemptLog(run, step)),
-    stop,
-  });
+  saveRun(run, [
+    makeRunEvent(run, "run.stopped", {
+      phase: step.id,
+      reason,
+      logPath,
+      stop,
+    }),
+  ]);
 }
 
 /** The step whose clean stop names the run, once `stopRun` has recorded one. */
@@ -456,9 +464,10 @@ export function finalizeRun(runView: RunView, outcome?: RunFinalizationSignals):
   } else {
     run.outcome = { phase: null, reason: "run not completed", logPath, resumable, at };
   }
-  saveRun(run);
-  appendRunEvent(run, "run.finished", {
-    status: run.status,
-    outcome: run.outcome,
-  });
+  saveRun(run, [
+    makeRunEvent(run, "run.finished", {
+      status: run.status,
+      outcome: run.outcome,
+    }),
+  ]);
 }

@@ -2,7 +2,7 @@
 // Where a run stands, step by step.
 //
 // The step list answers "how far did it get" the way a resume would: the
-// snapshot's steps, in pipeline order, as the run record reads them (`readRun`).
+// snapshot's steps, in pipeline order, as the run record reads them.
 // The snapshot is written after each event, so a runner that died between the
 // two leaves a terminal status in the journal alone; the run record reconciles
 // the two for such a run, and every other view of the run reads the same steps.
@@ -14,7 +14,7 @@
 // a dead line as current activity.
 
 import type { StepFailCause, StepFailKind } from "../../contracts/backends.js";
-import type { RawJournalEvent, RunJournalKnownEvent, PersistedStepState } from "../../run/index.js";
+import type { PersistedStepState, RawJournalEvent, RunJournalKnownEvent } from "../../run/index.js";
 import { effectiveStepStatus, lastFeedEvent } from "../../run/index.js";
 import type { ReadModelOptions } from "./projects.js";
 import { resolveRun } from "./runs.js";
@@ -101,8 +101,8 @@ function eventView(event: RawJournalEvent | RunJournalKnownEvent): RunEventView 
 /** Last line of `feed.jsonl`, or `undefined` when the feed is absent, empty, or
  *  made only of lines no reader can parse: the answer to "is anything happening
  *  right now". */
-function lastEvent(runDir: string): RunEventView | undefined {
-  const event = lastFeedEvent(runDir, TAIL_BYTES);
+function lastEvent(logDir: string): RunEventView | undefined {
+  const event = lastFeedEvent(logDir, TAIL_BYTES);
   return event ? eventView(event) : undefined;
 }
 
@@ -120,7 +120,7 @@ export function readSteps(
   const resolved = resolveRun(projectName, ticket, options);
   if (!resolved) return undefined;
 
-  const event = resolved.status === "RUNNING" ? lastEvent(resolved.run.runDir) : undefined;
+  const event = resolved.status === "RUNNING" ? lastEvent(resolved.run.logDir) : undefined;
   const coder = coderStepOf(resolved.run.state.steps);
   return {
     pipeline: resolved.run.pipeline,

@@ -16,10 +16,11 @@
 
 import type { AgentSession, AttemptStats, StepControl, StepUsage } from "../../contracts/backends.js";
 import { isAgentStep } from "../../contracts/backends.js";
+import type { RunJournalEvent } from "../journal.js";
 import type { PersistedAttempt } from "../persisted.js";
 import type { Run, RunStep } from "./run.js";
 import { chargeClosedAttempt, type SettledSpend } from "./cost-accounting.js";
-import { appendRunEvent } from "./run-journal.js";
+import { appendRunEvents, makeRunEvent } from "./run-journal.js";
 import { measuredAnything, splitAttemptStats } from "./cost-figures.js";
 
 /**
@@ -97,12 +98,16 @@ export function closeAttempt(
   return charged;
 }
 
-/** Journal a closure the caller has already saved. */
-export function journalAttemptClosed(run: Run, step: RunStep, attempt: PersistedAttempt): void {
+/** Build the `step.attempt.finished` event for a closed attempt. */
+export function buildAttemptClosedEvent(
+  run: Pick<Run, "runId">,
+  step: RunStep,
+  attempt: PersistedAttempt,
+): RunJournalEvent {
   // Every field is passed unconditionally, never through a conditional spread:
   // excess-property checking does not reach a spread, so a misspelled field name
   // would compile and land in the journal.
-  appendRunEvent(run, "step.attempt.finished", {
+  return makeRunEvent(run, "step.attempt.finished", {
     stepId: step.id,
     attempt: attempt.attempt,
     kind: attempt.kind,
@@ -118,4 +123,9 @@ export function journalAttemptClosed(run: Run, step: RunStep, attempt: Persisted
     reason: attempt.errors,
     interrupted: attempt.interrupted,
   });
+}
+
+/** Journal a closure the caller has already saved. */
+export function journalAttemptClosed(run: Run, step: RunStep, attempt: PersistedAttempt): void {
+  appendRunEvents(run, [buildAttemptClosedEvent(run, step, attempt)]);
 }

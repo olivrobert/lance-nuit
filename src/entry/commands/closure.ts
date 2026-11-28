@@ -5,20 +5,12 @@
 // they write one file beside the snapshot and never touch the snapshot itself.
 // A run that moves afterwards invalidates the closure on its own (run/record/closure.ts).
 
-import type { RunnerArgs } from "../cli-options.js";
-import type { PipelineContext } from "../../shared/language/context.js";
 import { buildPipelineContext } from "../../definition/index.js";
+import { awaitsHuman, closeRun, readLatestRun, reopenRun } from "../../run/index.js";
+import type { PipelineContext } from "../../shared/language/context.js";
 import { log } from "../../shared/runtime/logging.js";
-import {
-  awaitsHuman,
-  closureOf,
-  latestRunDir,
-  readClosureAt,
-  readLatestRun,
-  removeClosureAt,
-  writeClosureAt,
-} from "../../run/index.js";
 import { decisionActor } from "../../work-items/index.js";
+import type { RunnerArgs } from "../cli-options.js";
 import { pipelineNamesOf } from "./diagnostics-readers.js";
 import type { RunnerCommand } from "./runner-command.js";
 import { errorMessage, isValidTicket } from "./shared.js";
@@ -59,17 +51,16 @@ export function closeLatestRun(cwd: string, ticket: string, pipeline: string, ac
   if (!named.ok) return named;
   const run = readLatestRun(named.name, ticket, context);
   if (!run) return { ok: false, message: `No run of pipeline "${pipeline}" found for ${ticket}.` };
-  const { runDir, state, status } = run;
-  if (!awaitsHuman(status)) {
+  if (!awaitsHuman(run.status)) {
     return {
       ok: false,
-      message: `Run ${state.runId ?? runDir} is ${status}: only a failed or stopped run can be closed.`,
+      message: `Run ${run.runId} is ${run.status}: only a failed or stopped run can be closed.`,
     };
   }
-  writeClosureAt(runDir, closureOf(state, actor));
+  closeRun(run, actor);
   return {
     ok: true,
-    message: `Run ${state.runId ?? runDir} of ${ticket} closed by ${actor} (status kept: ${status}).`,
+    message: `Run ${run.runId} of ${ticket} closed by ${actor} (status kept: ${run.status}).`,
   };
 }
 
@@ -78,10 +69,9 @@ export function reopenLatestRun(cwd: string, ticket: string, pipeline: string): 
   const context = contextFor(cwd, ticket);
   const named = pipelineNameOf(context, ticket, pipeline);
   if (!named.ok) return named;
-  const runDir = latestRunDir(named.name, ticket, context);
-  if (!runDir) return { ok: false, message: `No run of pipeline "${pipeline}" found for ${ticket}.` };
-  if (!readClosureAt(runDir)) return { ok: true, message: `Run of ${ticket} was not closed.` };
-  removeClosureAt(runDir);
+  const run = readLatestRun(named.name, ticket, context);
+  if (!run) return { ok: false, message: `No run of pipeline "${pipeline}" found for ${ticket}.` };
+  if (!reopenRun(run)) return { ok: true, message: `Run of ${ticket} was not closed.` };
   return { ok: true, message: `Run of ${ticket} reopened.` };
 }
 

@@ -74,3 +74,23 @@ export function writeClosureAt(runDir: string, closure: RunClosure): void {
 export function removeClosureAt(runDir: string): void {
   rmSync(join(runDir, CLOSURE_FILE), { force: true });
 }
+
+/** Run handle accepted by closure operations. */
+export interface ClosableRun {
+  readonly logDir: string;
+  readonly state: PersistedRun;
+}
+
+/** Record a human closure on `run` by `actor`, returning the written closure. */
+export function closeRun(run: ClosableRun, actor: string, now: Date = new Date()): RunClosure {
+  const closure = closureOf(run.state, actor, now);
+  writeClosureAt(run.logDir, closure);
+  return closure;
+}
+
+/** Remove any human closure on `run`. Returns `true` if a closure existed and was removed. */
+export function reopenRun(run: Pick<ClosableRun, "logDir">): boolean {
+  if (!readClosureAt(run.logDir)) return false;
+  removeClosureAt(run.logDir);
+  return true;
+}

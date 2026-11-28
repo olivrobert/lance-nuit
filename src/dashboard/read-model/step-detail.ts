@@ -15,9 +15,9 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { PersistedAttempt } from "../../run/index.js";
 import { attemptCommandPath, figuresSpend } from "../../run/index.js";
-import { reportedCost } from "./cost.js";
-import { readLock, stampKey } from "../../work-items/index.js";
 import { isPathWithin } from "../../shared/lib/path-safety.js";
+import { readLock, stampKey } from "../../work-items/index.js";
+import { reportedCost } from "./cost.js";
 import { isSafeRelativePath, runTreePath } from "./explorer.js";
 import type { ReadModelOptions } from "./projects.js";
 import { type ResolvedRun, resolveRun } from "./runs.js";
@@ -137,9 +137,9 @@ export function readStepDetail(
   if (!resolved) return undefined;
   const attempts = attemptsOf(resolved, stepId);
   if (!attempts) return undefined;
-  const { runDir, state, pipeline } = resolved.run;
+  const { logDir, state, pipeline } = resolved.run;
 
-  const treePathOf = (inRun: string): string => runTreePath(resolved.workItemDir, runDir, inRun);
+  const treePathOf = (inRun: string): string => runTreePath(resolved.workItemDir, logDir, inRun);
   const selected =
     attemptNumber === undefined ? attempts.at(-1) : attempts.find((attempt) => attempt.attempt === attemptNumber);
   const logPath = selected ? safeLogPath(selected) : undefined;
@@ -151,7 +151,7 @@ export function readStepDetail(
     stepId,
     attempts: attempts.map((attempt) => attemptView(attempt, treePathOf)),
     ...(selected ? { attempt: selected.attempt } : {}),
-    ...(logPath ? fileExcerpts(runDir, logPath, treePathOf) : {}),
+    ...(logPath ? fileExcerpts(logDir, logPath, treePathOf) : {}),
     produced: producedBy(resolved.workItemDir, stampKey(stepId, state.lot)),
     ...(firstLog ? { stepDir: treePathOf(dirname(dirname(firstLog))) } : {}),
   };
@@ -188,16 +188,16 @@ export function readStepSession(
 }
 
 function fileExcerpts(
-  runDir: string,
+  logDir: string,
   logPath: string,
   treePathOf: (inRun: string) => string,
 ): Pick<StepDetail, "command" | "output"> {
-  const logFile = join(runDir, logPath);
+  const logFile = join(logDir, logPath);
   // The journal is trusted to name its own files, but a path is still checked
-  // against the run before it is opened.
-  if (!isPathWithin(runDir, logFile)) return {};
+  // against the run's log directory before it is opened.
+  if (!isPathWithin(logDir, logFile)) return {};
   const commandPath = attemptCommandPath(logPath);
-  const command = excerpt(join(runDir, commandPath), COMMAND_EXCERPT_BYTES, "head");
+  const command = excerpt(join(logDir, commandPath), COMMAND_EXCERPT_BYTES, "head");
   const output = excerpt(logFile, OUTPUT_EXCERPT_BYTES, "tail");
   return {
     ...(command ? { command: { ...command, path: treePathOf(commandPath) } satisfies TextExcerpt } : {}),

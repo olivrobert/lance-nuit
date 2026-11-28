@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { PersistedRun } from "../../run/index.js";
-import { failureOf, stopOf } from "./run-facts.ts";
+import { closureOf, failureOf, stopOf } from "./run-facts.ts";
 
 /** A snapshot reduced to what the facts read. */
 function snapshot(fields: Partial<PersistedRun>): PersistedRun {
@@ -57,4 +57,26 @@ test("run facts: a stop written before outcome.stop existed keeps its console se
   const state = snapshot({ stopped_reason: "escalated: plan needs approval" });
 
   expect(stopOf(state, "STOPPED")).toEqual({ detail: "escalated: plan needs approval" });
+});
+
+test("run facts: closureOf returns the closure only while current and awaiting a human", () => {
+  const updatedAt = "2026-09-05T08:00:00.000Z";
+  const closure = {
+    schemaVersion: 1 as const,
+    closedAt: "2026-09-06T08:00:00.000Z",
+    closedBy: "Olivier",
+    runUpdatedAt: updatedAt,
+  };
+  const state = snapshot({ updatedAt });
+
+  expect(closureOf({ status: "FAIL", state, closure })).toEqual({
+    at: "2026-09-06T08:00:00.000Z",
+    by: "Olivier",
+  });
+  expect(closureOf({ status: "FAIL", state })).toBeUndefined();
+  expect(
+    closureOf({ status: "FAIL", state: snapshot({ updatedAt: "2026-09-07T08:00:00.000Z" }), closure }),
+  ).toBeUndefined();
+  expect(closureOf({ status: "RUNNING", state, closure })).toBeUndefined();
+  expect(closureOf({ status: "PASS", state, closure })).toBeUndefined();
 });

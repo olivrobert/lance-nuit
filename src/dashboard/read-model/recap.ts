@@ -16,8 +16,8 @@
 // never replaces it.
 
 import type { StepUsage } from "../../contracts/backends.js";
-import type { DeepReadonly, PersistedPipelineChildRef, PersistedRun, PersistedStepState } from "../../run/index.js";
-import { composedRunDir, figuresSpend, measuredTokens, readRun, runSpend, runUsage } from "../../run/index.js";
+import type { DeepReadonly, PersistedStepState, RunRead } from "../../run/index.js";
+import { figuresSpend, measuredTokens, readChildRun, runSpend, runUsage } from "../../run/index.js";
 import { reportedCost } from "./cost.js";
 import type { ProjectEntry, ReadModelOptions } from "./projects.js";
 import { resolveRun, runsLocationOfProject } from "./runs.js";
@@ -56,29 +56,18 @@ function text(value: string | undefined): string | undefined {
   return value && value.length > 0 ? value : undefined;
 }
 
-/** Where the snapshots of a run live, so its children can be found. */
+type RecapRun = Pick<RunRead, "logDir" | "state">;
+
+/** A run with the project it belongs to, so its composed children can be read. */
 interface RunLocation {
   project: ProjectEntry;
-  runDir: string;
-  state: PersistedRun;
-}
-
-/** Directory of one child run, or `undefined` when the reference cannot name
- *  one safely. The run record places it (`composedRunDir`); only the ticket of a
- *  sub-US is checked here, since it comes from a file. */
-function childRunDir(parent: RunLocation, ref: PersistedPipelineChildRef): string | undefined {
-  if (ref.ticket && ref.ticket !== parent.state.ticket && !isTicketToken(ref.ticket)) return undefined;
-  return composedRunDir(
-    { runDir: parent.runDir, ...(parent.state.ticket ? { ticket: parent.state.ticket } : {}) },
-    ref,
-    runsLocationOfProject(parent.project),
-  );
+  run: RecapRun;
 }
 
 /** Add every agent step of `location`'s run — and of the runs it composed — to
  *  `costs`, keyed by model. */
 function collectModelCosts(location: RunLocation, costs: Map<string, number | undefined>, depth: number): void {
-  for (const step of location.state.steps) {
+  for (const step of location.run.state.steps) {
     if (step.orchestration) {
       if (depth < MAX_CHILD_DEPTH) collectChildCosts(location, step, costs, depth + 1);
       continue;
@@ -97,11 +86,14 @@ function collectChildCosts(
   costs: Map<string, number | undefined>,
   depth: number,
 ): void {
+  const location = runsLocationOfProject(parent.project);
   for (const ref of step.orchestration?.children ?? []) {
-    const runDir = childRunDir(parent, ref);
-    const child = runDir ? readRun(runDir, runsLocationOfProject(parent.project)) : null;
+    // A sub-US ticket comes from a persisted snapshot; reject anything that
+    // could steer a lookup outside the work-item tree.
+    if (ref.ticket && ref.ticket !== parent.run.state.ticket && !isTicketToken(ref.ticket)) continue;
+    const child = readChildRun(parent.run, ref, location);
     // A child never started, or whose snapshot is gone, leaves no split to show.
-    if (child) collectModelCosts({ project: parent.project, runDir: child.runDir, state: child.state }, costs, depth);
+    if (child) collectModelCosts({ project: parent.project, run: child }, costs, depth);
   }
 }
 
@@ -154,12 +146,11 @@ function modelsOf(steps: RunRecapStep[]): string[] {
 /** Every step of one run, a composed node with the models of its children. */
 export function recapStepsOf(
   project: ProjectEntry,
-  runDir: string,
-  state: PersistedRun,
+  run: Pick<RunRead, "logDir" | "state">,
   interrupted: boolean,
 ): RunRecapStep[] {
-  const location: RunLocation = { project, runDir, state };
-  return state.steps.map((step) =>
+  const location: RunLocation = { project, run };
+  return run.state.steps.map((step) =>
     recapStep(step, step.orchestration ? childModels(location, step) : undefined, interrupted),
   );
 }
@@ -180,7 +171,7 @@ export function readRecap(projectName: string, ticket: string, options: ReadMode
   const tokens = tokensOf(runUsage(state));
   const startedAt = text(state.createdAt);
   const endedAt = text(state.updatedAt);
-  const steps = recapStepsOf(resolved.project, resolved.run.runDir, state, resolved.interrupted);
+  const steps = recapStepsOf(resolved.project, resolved.run, resolved.interrupted);
   return {
     pipeline: resolved.run.pipeline,
     runId: state.runId ?? "",

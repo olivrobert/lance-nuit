@@ -117,3 +117,7 @@ export class FileRunStateStore implements RunStateStore {
     return { cwd, config: { specPath: DEFAULT_SPEC_PATH } } as PipelineContext;
   }
 }
+
+export function createRunStateStore(options: FileRunStateStoreOptions = {}): RunStateStore {
+  return new FileRunStateStore(options);
+}

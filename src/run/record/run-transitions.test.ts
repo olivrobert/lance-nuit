@@ -2,6 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { RunJournalEvent } from "../journal.js";
+import type { PersistedRun } from "../persisted.js";
+import type { RunEventStore, RunStateStore } from "../storage-ports.js";
 import type { Run, RunStep } from "./run.js";
 import { ConsoleRunReporter } from "../../entry/output/console-reporter.js";
 import { buildRunReport } from "../../entry/output/run-report.js";
@@ -774,4 +777,91 @@ test("abortRun: a step left running by a dead runner is not one this process is 
   expect(dead.status).toBe("running");
   expect(live.status).toBe("aborted");
   expect(run.outcome?.phase).toBe("b");
+});
+
+test("saveRun: transactional saveWithEvents commits snapshot + events in one call without calling eventStore.append", () => {
+  const calls: string[] = [];
+  const commits: Array<{ snapshot: PersistedRun; events: readonly RunJournalEvent[] }> = [];
+  const stateStore: RunStateStore = {
+    load: () => null,
+    loadLatest: () => null,
+    save: () => {
+      calls.push("save");
+    },
+    saveWithEvents: (snapshot, events) => {
+      calls.push(`saveWithEvents:${events.map((event) => event.type).join(",")}`);
+      commits.push({ snapshot, events });
+    },
+  };
+  const eventStore: RunEventStore = {
+    append: (_runId, event) => {
+      calls.push(`append:${event.type}`);
+    },
+    read: () => [],
+  };
+
+  const run = twoStepRun("transitions-tx-");
+  run.runId = "tx-run";
+  run.stateStore = stateStore;
+  run.eventStore = eventStore;
+  const step = run.steps[1]!;
+
+  updateStep(run, step, "running");
+  openAttempt(run, step, { kind: "step", command: "" });
+  abortRun(run, "SIGINT");
+  finalizeRun(run);
+
+  expect(calls).toEqual([
+    "saveWithEvents:step.status.changed",
+    "saveWithEvents:step.attempt.started",
+    "saveWithEvents:step.attempt.finished,step.status.changed,run.aborted",
+    "saveWithEvents:run.finished",
+  ]);
+  expect(commits).toHaveLength(4);
+  expect(commits[0]!.snapshot.steps[1]!.status).toBe("running");
+  expect(commits[1]!.snapshot.steps[1]!.attempts).toHaveLength(1);
+  expect(commits[2]!.snapshot.status).toBe("ABORTED");
+  expect(commits[3]!.snapshot.status).toBe("ABORTED");
+  expect(commits.every((commit) => commit.events.every((event) => event.runId === "tx-run"))).toBe(true);
+});
+
+test("saveRun: falls back to save followed by eventStore.append when saveWithEvents is absent", () => {
+  const calls: string[] = [];
+  const stateStore: RunStateStore = {
+    load: () => null,
+    loadLatest: () => null,
+    save: () => {
+      calls.push("save");
+    },
+  };
+  const eventStore: RunEventStore = {
+    append: (_runId, event) => {
+      calls.push(`append:${event.type}`);
+    },
+    read: () => [],
+  };
+
+  const run = twoStepRun("transitions-fallback-");
+  run.runId = "fallback-run";
+  run.stateStore = stateStore;
+  run.eventStore = eventStore;
+  const step = run.steps[1]!;
+
+  updateStep(run, step, "running");
+  openAttempt(run, step, { kind: "step", command: "" });
+  abortRun(run, "SIGINT");
+  finalizeRun(run);
+
+  expect(calls).toEqual([
+    "save",
+    "append:step.status.changed",
+    "save",
+    "append:step.attempt.started",
+    "save",
+    "append:step.attempt.finished",
+    "append:step.status.changed",
+    "append:run.aborted",
+    "save",
+    "append:run.finished",
+  ]);
 });

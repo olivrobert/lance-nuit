@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import type { ArtifactRef, WorkItemArtifactStore } from "../shared/language/artifact-ports.ts";
 import { createArtifactRef, isArtifactRef } from "../shared/language/artifact-ports.ts";
+import type { RunJournalEvent } from "./journal.ts";
 import type { PersistedRun } from "./persisted.ts";
 import type { Run } from "./record/run.ts";
-import type { LogRef, RunEventStore, RunLogStore, RunStateStore } from "./storage-ports.ts";
+import type { LogRef, RunEventStore, RunLogStore, RunStateSnapshot, RunStateStore } from "./storage-ports.ts";
 import { createLogRef, createRunRef, isLogRef, isRunRef, runRefFromRun } from "./storage-ports.ts";
 
 const run: Run = {
@@ -68,7 +69,13 @@ test("storage-ports: validates the integration contract", async () => {
     load: (_runId): PersistedRun | null => null,
     loadLatest: (_pipeline, _ticket): PersistedRun | null => null,
     save: (_run): void => undefined,
+    saveWithEvents: (_run, _events: readonly RunJournalEvent[]): void => undefined,
   };
+  const snapshot: RunStateSnapshot = {
+    state: { name: "feature", pipeline: "feature", steps: [] },
+    logDir: "/tmp/local-log-directory",
+  };
+  expect(snapshot.logDir).toBe("/tmp/local-log-directory");
   const eventStore: RunEventStore = {
     append: (_runId, _event): void => undefined,
     read: (_runId) => [],

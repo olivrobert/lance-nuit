@@ -1,9 +1,19 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { PersistedRun } from "../persisted.js";
-import { lastFeedEvent, readListedRun, readRun, readRunHistory } from "./run-read.js";
+import { closeRun, isClosureCurrent, readClosureAt, reopenRun } from "./closure.js";
+import {
+  hasWorkItemRuns,
+  lastFeedEvent,
+  listWorkItemLatestRuns,
+  listWorkItemRootRuns,
+  readChildRun,
+  readListedRun,
+  readRun,
+  readRunHistory,
+} from "./run-read.js";
 
 /** Above `pid_max` on every supported platform: the lock is unambiguously stale. */
 const DEAD_PID = 2147483646;
@@ -169,4 +179,249 @@ test("lastFeedEvent: the last line of the feed, never the journal", () => {
   expect(lastFeedEvent(dir, 64 * 1024)).toMatchObject({ type: "agent.output" });
   rmSync(join(dir, "feed.jsonl"));
   expect(lastFeedEvent(dir, 64 * 1024)).toBeUndefined();
+});
+
+function writeSnapshot(dir: string, state: Partial<PersistedRun>): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "state.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      name: state.pipeline ?? "feature",
+      pipeline: state.pipeline ?? "feature",
+      status: "PASS",
+      steps: [{ id: "plan", status: "done", retries: 0 }],
+      ...state,
+    }),
+  );
+}
+
+function createProjectRun(
+  cwd: string,
+  ticketRelDir: string,
+  pipeline: string,
+  runId: string,
+  state: Partial<PersistedRun> = {},
+  options: { latest?: boolean } = {},
+): string {
+  const pipelineDir = join(cwd, "work-items", ticketRelDir, "runs", pipeline);
+  const runDir = join(pipelineDir, runId);
+  writeSnapshot(runDir, { pipeline, runId, ...state });
+  if (options.latest) {
+    const link = join(pipelineDir, "latest");
+    rmSync(link, { force: true });
+    symlinkSync(runId, link);
+  }
+  return runDir;
+}
+
+test("readRun: populates logical identity, logDir, and hydrated closure", () => {
+  const dir = runningRun({
+    runId: "run-42",
+    pipeline: "implement",
+    ticket: "PROJ-42",
+    status: "FAIL",
+    updatedAt: "2026-09-05T09:00:00.000Z",
+  });
+
+  const beforeClose = readRun(dir, LOCATION);
+  if (!beforeClose) throw new Error("fixture not readable");
+  expect(beforeClose).toMatchObject({
+    runId: "run-42",
+    pipeline: "implement",
+    ticket: "PROJ-42",
+    logDir: dir,
+    runDir: dir,
+  });
+  expect(beforeClose.closure).toBeUndefined();
+
+  const fixedNow = new Date("2026-09-06T10:00:00.000Z");
+  const written = closeRun(beforeClose, "alice", fixedNow);
+  expect(written).toEqual({
+    schemaVersion: 1,
+    closedAt: "2026-09-06T10:00:00.000Z",
+    closedBy: "alice",
+    runUpdatedAt: "2026-09-05T09:00:00.000Z",
+  });
+  expect(isClosureCurrent(written, beforeClose.state)).toBe(true);
+
+  const afterClose = readRun(dir, LOCATION);
+  expect(afterClose?.closure).toEqual(written);
+
+  // Fallback runId to directory basename when a listed PersistedRun omits runId.
+  const noIdDir = mkdtempSync(join(tmpdir(), "run-read-noid-"));
+  const noIdRun = readListedRun(
+    {
+      runDir: noIdDir,
+      state: { name: "review", pipeline: "review", status: "PASS", steps: [] },
+    },
+    LOCATION,
+  );
+  expect(noIdRun.runId).toBe(basename(noIdDir));
+  expect(noIdRun.logDir).toBe(noIdDir);
+  expect(noIdRun.ticket).toBeUndefined();
+});
+
+test("closeRun and reopenRun: write, remove, and stay idempotent when not closed", () => {
+  const dir = runningRun({ status: "FAIL", updatedAt: "2026-09-05T10:00:00.000Z" });
+  const run = readRun(dir, LOCATION);
+  if (!run) throw new Error("fixture not readable");
+
+  expect(reopenRun(run)).toBe(false);
+
+  const closure = closeRun(run, "bob", new Date("2026-09-05T11:00:00.000Z"));
+  expect(readClosureAt(dir)).toEqual(closure);
+
+  expect(reopenRun(run)).toBe(true);
+  expect(readClosureAt(dir)).toBeUndefined();
+  expect(reopenRun(run)).toBe(false);
+});
+
+test("hasWorkItemRuns and listWorkItemLatestRuns: inspect and order latest runs across pipelines", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "run-read-proj-"));
+  const location = { cwd, specPath: "work-items" };
+
+  expect(hasWorkItemRuns(location, "PROJ-1")).toBe(false);
+
+  createProjectRun(
+    cwd,
+    "PROJ-1",
+    "spec",
+    "r-spec-1",
+    { ticket: "PROJ-1", updatedAt: "2026-09-05T08:00:00.000Z" },
+    { latest: true },
+  );
+  createProjectRun(
+    cwd,
+    "PROJ-1",
+    "impl",
+    "r-impl-1",
+    { ticket: "PROJ-1", createdAt: "2026-09-05T12:00:00.000Z" },
+    { latest: true },
+  );
+  // Pipeline without a latest symlink is ignored by listWorkItemLatestRuns.
+  createProjectRun(cwd, "PROJ-1", "qa", "r-qa-1", { ticket: "PROJ-1", updatedAt: "2026-09-05T15:00:00.000Z" });
+
+  expect(hasWorkItemRuns(location, "PROJ-1")).toBe(true);
+
+  const latest = listWorkItemLatestRuns(location, "PROJ-1");
+  expect(latest.map((run) => [run.pipeline, run.runId])).toEqual([
+    ["impl", "r-impl-1"],
+    ["spec", "r-spec-1"],
+  ]);
+
+  // Nested sub-US ticket resolves through resolveTicketDir.
+  createProjectRun(
+    cwd,
+    "PROJ-1/US-01",
+    "impl",
+    "r-us1",
+    { ticket: "PROJ-1-01", updatedAt: "2026-09-05T14:00:00.000Z" },
+    { latest: true },
+  );
+  expect(hasWorkItemRuns(location, "PROJ-1-01")).toBe(true);
+  expect(listWorkItemLatestRuns(location, "PROJ-1-01").map((run) => run.runId)).toEqual(["r-us1"]);
+});
+
+test("listWorkItemRootRuns: excludes child runs and marks current on the newest latest run", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "run-read-roots-"));
+  const location = { cwd, specPath: "work-items" };
+
+  createProjectRun(cwd, "PROJ-2", "spec", "r-spec-old", {
+    ticket: "PROJ-2",
+    updatedAt: "2026-09-05T07:00:00.000Z",
+  });
+  createProjectRun(
+    cwd,
+    "PROJ-2",
+    "spec",
+    "r-spec-latest",
+    { ticket: "PROJ-2", updatedAt: "2026-09-05T09:00:00.000Z" },
+    { latest: true },
+  );
+  createProjectRun(
+    cwd,
+    "PROJ-2",
+    "impl",
+    "r-impl-latest",
+    { ticket: "PROJ-2", updatedAt: "2026-09-05T11:00:00.000Z" },
+    { latest: true },
+  );
+  // Child run composed by r-impl-latest must be excluded even if newer.
+  createProjectRun(cwd, "PROJ-2", "sub", "r-child-1", {
+    ticket: "PROJ-2",
+    parentRunId: "r-impl-latest",
+    updatedAt: "2026-09-05T12:00:00.000Z",
+  });
+
+  const roots = listWorkItemRootRuns(location, "PROJ-2");
+  const byId = new Map(roots.map((run) => [run.runId, run.current]));
+
+  expect(byId.size).toBe(3);
+  expect(byId.has("r-child-1")).toBe(false);
+  expect(byId.get("r-impl-latest")).toBe(true);
+  expect(byId.get("r-spec-latest")).toBe(false);
+  expect(byId.get("r-spec-old")).toBe(false);
+});
+
+test("readChildRun: resolves child runs on the same ticket and on another ticket", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "run-read-child-"));
+  const location = { cwd, specPath: "work-items" };
+
+  const parentDir = createProjectRun(cwd, "PROJ-3", "feature", "r-parent", {
+    ticket: "PROJ-3",
+    updatedAt: "2026-09-05T08:00:00.000Z",
+  });
+  createProjectRun(cwd, "PROJ-3", "review", "r-same-ticket", {
+    ticket: "PROJ-3",
+    parentRunId: "r-parent",
+    status: "PASS",
+  });
+  createProjectRun(cwd, "PROJ-3/US-01", "us-impl", "r-other-ticket", {
+    ticket: "PROJ-3-01",
+    parentRunId: "r-parent",
+    status: "FAIL",
+  });
+
+  const parent = readRun(parentDir, location);
+  if (!parent) throw new Error("parent fixture not readable");
+
+  const sameTicketChild = readChildRun(parent, { pipeline: "review", runId: "r-same-ticket" }, location);
+  expect(sameTicketChild).toMatchObject({
+    runId: "r-same-ticket",
+    pipeline: "review",
+    ticket: "PROJ-3",
+    status: "PASS",
+  });
+
+  const otherTicketChild = readChildRun(
+    parent,
+    { pipeline: "us-impl", runId: "r-other-ticket", ticket: "PROJ-3-01" },
+    location,
+  );
+  expect(otherTicketChild).toMatchObject({
+    runId: "r-other-ticket",
+    pipeline: "us-impl",
+    ticket: "PROJ-3-01",
+    status: "FAIL",
+  });
+
+  expect(readChildRun(parent, { pipeline: "review" }, location)).toBeNull();
+  expect(readChildRun(parent, { pipeline: "../escape", runId: "r-same-ticket" }, location)).toBeNull();
+  expect(readChildRun(parent, { pipeline: "review", runId: "missing" }, location)).toBeNull();
+});
+
+test("readRunHistory(runRead): accepts a RunRead handle directly", () => {
+  const dir = runningRun();
+  const run = readRun(dir, LOCATION);
+  if (!run) throw new Error("fixture not readable");
+
+  const history = readRunHistory(run);
+
+  expect(history.attempts.get("coder")).toMatchObject([{ attempt: 1, status: "running" }]);
+  expect(history.events.map((event) => event.type)).toEqual([
+    "step.attempt.started",
+    "step.attempt.finished",
+    "step.status.changed",
+  ]);
 });

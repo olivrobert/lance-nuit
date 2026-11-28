@@ -6,8 +6,8 @@
 // need from me now", not "what did each pipeline do". The other runs stay
 // visible in the explorer (ticket 03).
 //
-// Every read goes through the runner's own readers: the run record's `readRun`,
-// the work-item store's `WorkItemArtifactStore` and
+// Every read goes through the runner's own readers: the run record's
+// `listWorkItemLatestRuns`, the work-item store's `WorkItemArtifactStore` and
 // `gateDecisionStatus`. This module composes them, it never parses `state.json`
 // or the journal itself. Nothing is
 // cached across calls — a per-call cache is enough for a few dozen work items
@@ -19,17 +19,17 @@ import type { StepFailCause, StepFailKind } from "../../contracts/backends.js";
 import type { PersistedRun } from "../../run/index.js";
 import {
   awaitsHuman,
+  type HistoryEntry,
   hasVerdict,
   isCompleted,
   isFailure,
   lastPassInterrupted,
   owesWork,
-  runSpend,
-  type HistoryEntry,
   readHistory,
+  runSpend,
 } from "../../run/index.js";
-import { itemCost } from "./cost.js";
 import { workItemLayout } from "../../work-items/index.js";
+import { itemCost } from "./cost.js";
 import { latestLaunchByItem } from "./launches.js";
 import { type ProjectEntry, type ReadModelOptions, readProjects, ticketUrl } from "./projects.js";
 import {
@@ -226,7 +226,7 @@ async function buildItem(project: ProjectEntry, ticket: string, cache: RequestCa
   const branch = runId ? branchOf(project, runId, cache) : undefined;
   const key = `${project.name}/${ticket}`;
   const launch = cache.launches.get(key);
-  const closed = closureOf(selected.runDir, state, status);
+  const closed = closureOf(selected);
   // A runner the dashboard just spawned is running before it has written
   // anything: the launch, not the snapshot, is what knows that. A closed run
   // waits on nobody, whatever its status says.

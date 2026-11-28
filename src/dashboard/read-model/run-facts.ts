@@ -9,12 +9,11 @@
 // field existed, because those snapshots stay on disk and stay listed.
 
 import type { StepFailCause, StepFailKind } from "../../contracts/backends.js";
-import type { PersistedRun, RunStopState } from "../../run/index.js";
+import type { PersistedRun, RunRead, RunStopState } from "../../run/index.js";
 import {
   awaitsHuman,
   isClosureCurrent,
   isFailure,
-  readClosureAt,
   remainingWork,
   runProvesUnpricedSpend,
   strictCostAccountingFor,
@@ -184,9 +183,8 @@ export async function approvalOf(
  * run moved, so whatever it now waits on is new. A closure on a status nobody
  * waits on (PASS, RUNNING) is ignored too, rather than hiding a live run.
  */
-export function closureOf(runDir: string, state: PersistedRun, status: ItemStatus): RunClosure | undefined {
-  if (!awaitsHuman(status)) return undefined;
-  const closure = readClosureAt(runDir);
-  if (!closure || !isClosureCurrent(closure, state)) return undefined;
-  return { at: closure.closedAt, by: closure.closedBy };
+export function closureOf(run: Pick<RunRead, "closure" | "state" | "status">): RunClosure | undefined {
+  if (!awaitsHuman(run.status)) return undefined;
+  if (!run.closure || !isClosureCurrent(run.closure, run.state)) return undefined;
+  return { at: run.closure.closedAt, by: run.closure.closedBy };
 }

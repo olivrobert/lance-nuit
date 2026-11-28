@@ -18,8 +18,8 @@ import { type Dirent, readdirSync, readFileSync, realpathSync, statSync } from "
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RunStopState } from "../../run/index.js";
 import { isFailure, runSnapshotFile } from "../../run/index.js";
-import { isReservedArtifactName, isValidSubjectToken, readDecisionIn, workItemLayout } from "../../work-items/index.js";
 import { isPathWithin } from "../../shared/lib/path-safety.js";
+import { isReservedArtifactName, isValidSubjectToken, readDecisionIn, workItemLayout } from "../../work-items/index.js";
 import type { ReadModelOptions } from "./projects.js";
 import { resolveRun } from "./runs.js";
 import type { FileContentKind, FileRead, ImageRead, TreeDirectory, TreeFile, TreeNode, WorkItemTree } from "./types.js";
@@ -100,10 +100,10 @@ function limitFor(kind: FileContentKind): number {
  */
 const RUN_PREFIX = "run";
 
-/** `runDir` is a real path: containment is checked against the real root, or a
+/** `logDir` is a real path: containment is checked against the real root, or a
  *  project reached through a symlinked home would look detached from its runs. */
-function runDirOutside(root: string, runDir: string): boolean {
-  return !isPathWithin(realRoot(root) ?? root, runDir);
+function logDirOutside(root: string, logDir: string): boolean {
+  return !isPathWithin(realRoot(root) ?? root, logDir);
 }
 
 /** Tree paths are POSIX-style whatever the platform: they travel to a browser
@@ -276,17 +276,17 @@ export function readTree(
   if (!resolved) return undefined;
 
   const root = resolved.workItemDir;
-  const runDir = resolved.run.runDir;
+  const logDir = resolved.run.logDir;
   const budget: Budget = { left: MAX_ENTRIES };
   const children = walk(root, root, 0, budget);
 
-  const detached = runDirOutside(root, runDir);
+  const detached = logDirOutside(root, logDir);
   if (detached) {
     children.push({
       kind: "directory",
       name: RUN_PREFIX,
       path: RUN_PREFIX,
-      children: walk(runDir, runDir, 1, budget, RUN_PREFIX),
+      children: walk(logDir, logDir, 1, budget, RUN_PREFIX),
     });
   }
 
@@ -296,10 +296,10 @@ export function readTree(
   if (gate) gate.gate = true;
 
   const failed = isFailure(resolved.status);
-  const snapshotName = basename(runSnapshotFile(runDir));
+  const snapshotName = basename(runSnapshotFile(logDir));
   const stateCandidate = detached
     ? `${RUN_PREFIX}/${snapshotName}`
-    : `${treePath(realRoot(root) ?? root, runDir)}/${snapshotName}`;
+    : `${treePath(realRoot(root) ?? root, logDir)}/${snapshotName}`;
   const fallback = failed ? findFile(children, stateCandidate) : undefined;
 
   const defaultFile = gate ?? fallback;
@@ -315,11 +315,12 @@ export function readTree(
   };
 }
 
-/** Tree path of a file of the run directory, as `readTree` lists it: under the
- *  work item when the run lives there, under `run/` when it sits outside. */
-export function runTreePath(workItemDir: string, runDir: string, inRun: string): string {
-  if (runDirOutside(workItemDir, runDir)) return `${RUN_PREFIX}/${inRun}`;
-  return `${treePath(realRoot(workItemDir) ?? workItemDir, runDir)}/${inRun}`;
+/** Tree path of a file of the run's log directory, as `readTree` lists it:
+ *  under the work item when the run lives there, under `run/` when it sits
+ *  outside. */
+export function runTreePath(workItemDir: string, logDir: string, inRun: string): string {
+  if (logDirOutside(workItemDir, logDir)) return `${RUN_PREFIX}/${inRun}`;
+  return `${treePath(realRoot(workItemDir) ?? workItemDir, logDir)}/${inRun}`;
 }
 
 /** Lexical rejection, before any filesystem call: an absolute path, a traversal
@@ -363,9 +364,9 @@ function locate(projectName: string, ticket: string, relativePath: string, optio
   if (!resolved) return { status: "not-found" };
   if (!isSafeRelativePath(relativePath)) return { status: "denied", reason: "path escapes the work item" };
 
-  const detached = runDirOutside(resolved.workItemDir, resolved.run.runDir);
+  const detached = logDirOutside(resolved.workItemDir, resolved.run.logDir);
   const underRun = detached && relativePath.startsWith(`${RUN_PREFIX}/`);
-  const root = underRun ? resolved.run.runDir : resolved.workItemDir;
+  const root = underRun ? resolved.run.logDir : resolved.workItemDir;
   const path = underRun ? relativePath.slice(RUN_PREFIX.length + 1) : relativePath;
 
   const candidate = resolve(root, path);

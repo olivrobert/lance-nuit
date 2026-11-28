@@ -283,19 +283,22 @@ const EVENT_VALUES = ["AgentSession", "RunOutcomeState", "RunStopState", "StepCo
 const HANDED_OUT: Record<string, string[]> = {
   // Readers: a snapshot read from disk for the call.
   RunRead: RUN_COPY,
+  ClosableRun: RUN_COPY,
   readRun: RUN_COPY,
   readLatestRun: RUN_COPY,
   readListedRun: RUN_COPY,
+  listWorkItemLatestRuns: RUN_COPY,
+  listWorkItemRootRuns: RUN_COPY,
+  readChildRun: RUN_COPY,
   // Attempts and events read back from the journal for the call.
   RunHistory: [...EVENT_VALUES, "PersistedAttempt"].sort(),
   readRunHistory: [...EVENT_VALUES, "PersistedAttempt"].sort(),
   RunJournalReport: EVENT_VALUES,
   readRunJournal: EVENT_VALUES,
   lastFeedEvent: EVENT_VALUES,
-  // The file stores: they read copies from disk, and are given what the run
+  // The file store: reads copies from disk, and is given what the run
   // record writes (see GIVEN_TO_STORES).
   FileRunEventStore: EVENT_VALUES,
-  FileRunStateStore: RUN_COPY,
   // What a spawn returned, which the caller gives `settleAttempt`: built by the
   // backend, never read from a run. The figures are copied into the run; the
   // session is kept as it is, and the scan below checks no caller writes it.

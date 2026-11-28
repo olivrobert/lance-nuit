@@ -7,39 +7,39 @@
 // verdict to `finalizeRun` (`run/record/run-transitions.ts`), and the persisted child
 // reference to `run/record/child-transitions.ts`.
 
-import { loadOrCreateRun } from "./load-or-create-run.js";
-import { errorMessage } from "../../shared/lib/errors.js";
-import type { PipelineLot } from "../../shared/language/context.js";
 import type { PipelineInvocationDefinition } from "../../definition/index.js";
-import type { ChildRefView, RunView } from "../../run/index.js";
 import { loadPipelineDefinition } from "../../definition/index.js";
+import type { ChildRefView, RunView } from "../../run/index.js";
 import {
   bindChildRunDir,
   chargeChildReconciliation,
   childCostCeiling,
   completedSuccessfully,
   costGate,
+  createRunStateStore,
+  emitRunStats,
   failChildLaunch,
-  FileRunStateStore,
   finalizeRun,
   isBudgetExceeded,
   isChildSettled,
   isHalted,
-  recordChildStarted,
-  remainingWork,
   type RunBudget,
   type RunOutcome,
+  recordChildStarted,
+  remainingWork,
   settleChild,
-  emitRunStats,
 } from "../../run/index.js";
-import { DONE, failed, NO_COST_STOPS, type StepIssue, stopped } from "./step-issue.js";
-import type { PipelineOrchestrationInput } from "./pipeline-orchestration-types.js";
+import type { PipelineLot } from "../../shared/language/context.js";
+import { errorMessage } from "../../shared/lib/errors.js";
+import { loadOrCreateRun } from "./load-or-create-run.js";
 import {
   childContext,
   lineageForChild,
   resolvePipelinePath,
   resolveTicket,
 } from "./pipeline-orchestration-resolution.js";
+import type { PipelineOrchestrationInput } from "./pipeline-orchestration-types.js";
+import { DONE, failed, NO_COST_STOPS, type StepIssue, stopped } from "./step-issue.js";
 
 /**
  * The one gate every composed launch passes through: a child of a `runPipeline`
@@ -118,7 +118,7 @@ export async function executeChild(
 
   // 4. Boot. A used identity must resume THAT snapshot. A boot failure leaves
   //    the reference resumable.
-  const stateStore = new FileRunStateStore({ context: childCtx, pipeline: childDefinition.name, ticket });
+  const stateStore = createRunStateStore({ context: childCtx, pipeline: childDefinition.name, ticket });
   let childRun: RunView;
   let childResumed: boolean;
   try {

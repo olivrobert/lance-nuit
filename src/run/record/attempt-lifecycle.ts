@@ -17,11 +17,11 @@ import type { PersistedAttempt } from "../persisted.js";
 import type { RunAttemptView, RunStepView, RunView } from "../run.js";
 import type { Run, RunStep } from "./run.js";
 import { writable } from "./run.js";
-import { closeAttempt, journalAttemptClosed } from "./attempt-closure.js";
+import { buildAttemptClosedEvent, closeAttempt } from "./attempt-closure.js";
 import type { RunBudget } from "./budget.js";
 import { chargeAttemptToLedger, isUnpricedSpend } from "./cost-accounting.js";
 import { recordCostStop } from "./cost-stop-events.js";
-import { appendRunEvent, relativeRunPath } from "./run-journal.js";
+import { appendRunEvent, makeRunEvent, relativeRunPath } from "./run-journal.js";
 import { saveRun } from "./run-repository.js";
 import { attemptLogPath, logicalAttemptLogPath, nextAttemptNumber, writeAttemptCommand } from "./run-timeline.js";
 import { recordStepVerdict } from "./run-transitions.js";
@@ -78,14 +78,15 @@ export function openAttempt(runView: RunView, stepView: RunStepView, opening: At
       // failing the attempt over it would cost the run.
     }
   }
-  saveRun(run);
-  appendRunEvent(run, "step.attempt.started", {
-    stepId: step.id,
-    attempt: opened.attempt.attempt,
-    kind: opening.kind,
-    sessionId: opening.session?.id ?? null,
-    logPath: opened.attempt.log_path,
-  });
+  saveRun(run, [
+    makeRunEvent(run, "step.attempt.started", {
+      stepId: step.id,
+      attempt: opened.attempt.attempt,
+      kind: opening.kind,
+      sessionId: opening.session?.id ?? null,
+      logPath: opened.attempt.log_path,
+    }),
+  ]);
   return opened;
 }
 
@@ -156,8 +157,7 @@ export function settleAttempt(
   chargeAttemptToLedger(run, budget, settled.control, settled.usage, {
     guardProvedUnpriced: result.costUnaccounted === true,
   });
-  saveRun(run);
-  journalAttemptClosed(run, step, attempt);
+  saveRun(run, [buildAttemptClosedEvent(run, step, attempt)]);
   // A guard kill is a stop, not a technical break: recorded like a gate's, so the
   // retry loops stop and the report names the cost stop instead of the process
   // the guard had to kill to reach it.

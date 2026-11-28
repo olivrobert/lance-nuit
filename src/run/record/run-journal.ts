@@ -17,6 +17,7 @@ import type {
   RunJournalEventType,
   RunJournalKnownEvent,
 } from "../journal.js";
+import type { RunEventStore } from "../storage-ports.js";
 import type { Run } from "./run.js";
 import { FileRunEventStore } from "./stores/file-run-event-store.js";
 
@@ -32,42 +33,71 @@ export function relativeRunPath(runDir: string, path: string | null | undefined)
  * the first failure once, and the snapshot already holds the transition. */
 export type RunEventTarget = Pick<Run, "run_dir" | "runId" | "eventStore">;
 
+/** Source a journal reader accepts: a directory path, an in-memory run target,
+ *  or a read model carrying `logDir` / `runDir`. */
+export type RunEventSource =
+  | RunEventTarget
+  | { readonly logDir: string; readonly runId?: string; readonly eventStore?: RunEventStore }
+  | { readonly runDir: string; readonly runId?: string; readonly eventStore?: RunEventStore };
+
 /** Payload of one event type: the type's own fields, minus the identity
- *  `appendRunEvent` stamps itself. */
+ *  `makeRunEvent` stamps itself. */
 export type JournalInput<T extends RunJournalEventType> = Omit<
   Extract<RunJournalKnownEvent, { type: T }>,
   "ts" | "runId" | "type"
 >;
+
+/** Construct a timestamped contracted journal event without performing I/O. */
+export function makeRunEvent<T extends RunJournalEventType>(
+  run: Pick<Run, "runId">,
+  type: T,
+  data: JournalInput<T>,
+): RunJournalEvent {
+  // The payload is `JournalInput<T>` by construction, but TypeScript cannot
+  // relate a generic spread to the matching member of the union.
+  return {
+    ts: new Date().toISOString(),
+    type,
+    ...(run.runId ? { runId: run.runId } : {}),
+    ...data,
+  } as unknown as RunJournalEvent;
+}
+
+/** Append prebuilt journal events best-effort: a failed append must never lose
+ *  transition progress already persisted in the snapshot. */
+export function appendRunEvents(run: RunEventTarget, events: readonly RunJournalEvent[]): void {
+  for (const event of events) {
+    try {
+      if (run.eventStore && run.runId) run.eventStore.append(run.runId, event);
+      else new FileRunEventStore({ runDir: run.run_dir }).appendAt(run.run_dir, event);
+    } catch {
+      // Best effort by design: a failed append must not lose code progress.
+    }
+  }
+}
 
 export function appendRunEvent<T extends RunJournalEventType>(
   run: RunEventTarget,
   type: T,
   data: JournalInput<T>,
 ): void {
-  try {
-    // The payload is `JournalInput<T>` by construction, but TypeScript cannot
-    // relate a generic spread to the matching member of the union.
-    const event = {
-      ts: new Date().toISOString(),
-      type,
-      ...(run.runId ? { runId: run.runId } : {}),
-      ...data,
-    } as unknown as RunJournalEvent;
-    if (run.eventStore && run.runId) run.eventStore.append(run.runId, event);
-    else new FileRunEventStore({ runDir: run.run_dir }).appendAt(run.run_dir, event);
-  } catch {
-    // Best effort by design: a failed append must not lose code progress.
-  }
+  appendRunEvents(run, [makeRunEvent(run, type, data)]);
+}
+
+function resolveEventDir(source: string | RunEventSource): string {
+  if (typeof source === "string") return source;
+  if ("run_dir" in source) return source.run_dir;
+  if ("logDir" in source && source.logDir) return source.logDir;
+  if ("runDir" in source) return source.runDir;
+  return "";
 }
 
 /** Contracted events, in order; `unknown` and `invalid` entries are left out. */
-export function readRunEvents(runDir: string): RunJournalEvent[];
-export function readRunEvents(run: RunEventTarget): RunJournalEvent[];
-export function readRunEvents(source: string | RunEventTarget): RunJournalEvent[] {
+export function readRunEvents(source: string | RunEventSource): RunJournalEvent[] {
   if (typeof source !== "string" && source.eventStore && source.runId) {
     return source.eventStore.read(source.runId);
   }
-  const runDir = typeof source === "string" ? source : source.run_dir;
+  const runDir = resolveEventDir(source);
   return new FileRunEventStore({ runDir }).readAt(runDir);
 }
 
@@ -78,12 +108,10 @@ export interface RunJournalReport extends RunJournalCounts {
   entries: JournalEntry[];
 }
 
-export function readRunJournal(runDir: string): RunJournalReport;
-export function readRunJournal(run: RunEventTarget): RunJournalReport;
-export function readRunJournal(source: string | RunEventTarget): RunJournalReport {
+export function readRunJournal(source: string | RunEventSource): RunJournalReport {
   if (typeof source !== "string" && source.eventStore?.readJournal && source.runId) {
     return source.eventStore.readJournal(source.runId);
   }
-  const runDir = typeof source === "string" ? source : source.run_dir;
+  const runDir = resolveEventDir(source);
   return new FileRunEventStore({ runDir }).readJournalAt(runDir);
 }

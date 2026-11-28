@@ -9,7 +9,24 @@
 
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import type { Pipeline } from "../../definition/index.js";
+import { loadPipelineDefinition } from "../../definition/index.js";
+import { checkForkSource, runDispatch, selectDispatch, validateDispatchArgs } from "../../execution/index.js";
+import {
+  createRunStateStore,
+  type ForkSource,
+  latestRunHolder,
+  type RunStateStore,
+  selectForkSource,
+} from "../../run/index.js";
+import { enclosingKitProjectRoot, KIT_DIR } from "../../shared/env/kit-paths.js";
+import type { PipelineContext } from "../../shared/language/context.js";
+import { errorMessage } from "../../shared/lib/errors.js";
+import { log } from "../../shared/runtime/logging.js";
+import { type ApprovalDecision, type RecordedApproval, recordApproval } from "../../work-items/index.js";
 import { runBoot } from "../boot/step.js";
+import { parseRunnerArgs } from "../cli/parse.js";
+import { CliError, type RunnerArgs } from "../cli-options.js";
 import {
   describeRecordedApproval,
   describeRecordedRejection,
@@ -17,18 +34,7 @@ import {
   resolveApprovableArtifact,
 } from "../commands/approval-subject.js";
 import { COMMANDS } from "../commands/command.js";
-import { checkForkSource, runDispatch, selectDispatch, validateDispatchArgs } from "../../execution/index.js";
-import { enclosingKitProjectRoot, KIT_DIR } from "../../shared/env/kit-paths.js";
 import type { WorktreeSpec } from "../env/worktree.js";
-import { errorMessage } from "../../shared/lib/errors.js";
-import type { PipelineContext } from "../../shared/language/context.js";
-import type { Pipeline } from "../../definition/index.js";
-import { loadPipelineDefinition } from "../../definition/index.js";
-import { CliError, type RunnerArgs } from "../cli-options.js";
-import { parseRunnerArgs } from "../cli/parse.js";
-import { log } from "../../shared/runtime/logging.js";
-import { type ApprovalDecision, type RecordedApproval, recordApproval } from "../../work-items/index.js";
-import { FileRunStateStore, type ForkSource, latestRunHolder, selectForkSource } from "../../run/index.js";
 import { composeRunnerRegistries } from "./registries.js";
 
 /** A ticket reaches the filesystem (context paths, worktree directory) before any
@@ -41,7 +47,7 @@ export interface ReadyRun {
   context: PipelineContext;
   pipelineDef: Pipeline;
   pipelinePath: string;
-  stateStore: FileRunStateStore;
+  stateStore: RunStateStore;
   worktreeMode: boolean;
   /** The run `--start-at` forks, checked before any decision was recorded. */
   forkSource?: ForkSource;
@@ -270,7 +276,7 @@ export async function startup(argv: string[]): Promise<StartupOutcome> {
   // def.name for resume state. Only a child approval later rebuilds the definition
   // in the parent's context.
   const pipelineDef = await loadPipelineDefinition(pipelinePath, context);
-  const stateStore = new FileRunStateStore({ context, pipeline: pipelineDef.name, ticket: args.ticket });
+  const stateStore = createRunStateStore({ context, pipeline: pipelineDef.name, ticket: args.ticket });
 
   const untilError = checkStepBounds(args, pipelineDef);
   if (untilError) {

@@ -3,8 +3,11 @@
 // and resume logic live in their own modules.
 
 import { basename, isAbsolute, relative } from "node:path";
+import type { RunJournalEvent } from "../journal.js";
 import type { PersistedRun, PersistedStepState } from "../persisted.js";
+import type { RunStateStore } from "../storage-ports.js";
 import type { Run, RunStep } from "./run.js";
+import { appendRunEvents } from "./run-journal.js";
 import { RUN_SNAPSHOT_VERSION } from "./schema.js";
 import { FileRunStateStore } from "./stores/file-run-state-store.js";
 
@@ -74,12 +77,13 @@ function persistedRun(run: Run): PersistedRun {
 }
 
 /**
- * Write a complete snapshot through a temporary file and atomic rename. A kill
- * during the write must never leave truncated resume JSON. A write error
- * propagates: the journal event a transition appends after this call must never
- * describe a state that was not saved.
+ * Write a complete snapshot through the configured store, optionally paired
+ * with the journal events of the same transition. Transactional stores commit
+ * both in one `saveWithEvents` call; non-transactional stores persist the
+ * snapshot first and then append the events best-effort so the journal never
+ * describes a state that was not saved.
  */
-export function saveRun(run: Run): void {
+export function saveRun(run: Run, events?: readonly RunJournalEvent[]): void {
   if (run.readOnly) {
     throw new Error(
       `Run ${run.runId ?? run.run_dir} is finished (${run.status}): its snapshot is never written again.`,
@@ -93,7 +97,16 @@ export function saveRun(run: Run): void {
   run.runId ??= basename(run.run_dir);
   run.updatedAt = new Date().toISOString();
   const snapshot = persistedRun(run);
-  const store = run.stateStore ?? new FileRunStateStore({ pipeline: run.pipeline, ticket: run.ticket });
-  if (store.saveAt) store.saveAt(snapshot, run.run_dir);
+  const stampedEvents =
+    events && events.length > 0 && run.runId
+      ? events.map((event) => (event.runId ? event : { ...event, runId: run.runId }))
+      : events;
+  const store: RunStateStore = run.stateStore ?? new FileRunStateStore({ pipeline: run.pipeline, ticket: run.ticket });
+  if (stampedEvents && stampedEvents.length > 0 && store.saveWithEvents) {
+    store.saveWithEvents(snapshot, stampedEvents);
+    return;
+  }
+  if (store instanceof FileRunStateStore) store.saveAt(snapshot, run.run_dir);
   else store.save(snapshot);
+  if (stampedEvents && stampedEvents.length > 0) appendRunEvents(run, stampedEvents);
 }

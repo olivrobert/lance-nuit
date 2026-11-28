@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import type { PersistedRun } from "../../persisted.js";
 import { buildPipelineContext } from "../../../definition/pipeline/context.js";
 import { FileRunSnapshotCatalog } from "./file-run-snapshot-catalog.js";
-import { FileRunStateStore } from "./file-run-state-store.js";
+import { createRunStateStore, FileRunStateStore } from "./file-run-state-store.js";
 
 function persistedRun(runId: string): PersistedRun {
   return {
@@ -94,4 +94,10 @@ test("file-run-state-store: validates the integration contract", () => {
     state: { runId: run.runId },
   });
   expect(snapshots[0]!.modifiedAt).toBeNumber();
+});
+
+test("createRunStateStore constructs a RunStateStore instance", () => {
+  const cwd = mkdtempSync(join("/tmp", "create-run-state-store-"));
+  const store = createRunStateStore({ cwd, pipeline: "feature", ticket: "PROJ-1" });
+  expect(store).toBeInstanceOf(FileRunStateStore);
 });

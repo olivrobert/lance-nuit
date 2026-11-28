@@ -26,9 +26,9 @@ import type { Run, RunStep } from "./run.js";
 import type { RunEventStore, RunLogStore, RunStateStore } from "../storage-ports.js";
 import { log } from "../../shared/runtime/logging.js";
 import type { PersistedAttempt, PersistedStepState } from "../persisted.js";
-import { closeAttempt, journalAttemptClosed } from "./attempt-closure.js";
+import { buildAttemptClosedEvent, closeAttempt, journalAttemptClosed } from "./attempt-closure.js";
 import { costIsLowerBound, runProvesUnpricedSpend, runSpend } from "./cost-accounting.js";
-import { appendRunEvent } from "./run-journal.js";
+import { appendRunEvent, appendRunEvents, makeRunEvent, type RunJournalEvent } from "./run-journal.js";
 import { remainingWork } from "./run-predicates.js";
 import { saveRun } from "./run-repository.js";
 import { RUN_SNAPSHOT_VERSION } from "./schema.js";
@@ -43,7 +43,6 @@ import {
   claimRunDir,
   pipelineRunsDir,
   pointLatestTo,
-  type RunDirResolution,
   releaseRunDir,
   runLockHolder,
   STATE_FILE,
@@ -124,14 +123,12 @@ export interface OpenedRun {
   resumed: boolean;
 }
 
-type SelectionResolvingStore = RunStateStore & {
-  resolveRunDirSelection?: (
-    pipeline: string,
-    ticket?: string,
-    explicitRunDir?: string,
-    fresh?: boolean,
-    context?: PipelineContext,
-  ) => RunDirResolution;
+/** Narrowing view for filesystem-backed stores (and test doubles) that expose
+ *  path-based helpers outside the logical `RunStateStore` port. */
+type FileBackedStateStore = RunStateStore & {
+  readAt?: FileRunStateStore["readAt"];
+  resolveRunDir?: FileRunStateStore["resolveRunDir"];
+  resolveRunDirSelection?: FileRunStateStore["resolveRunDirSelection"];
 };
 
 function strictSnapshotError(
@@ -251,11 +248,15 @@ function applyUnmeteredAuthorization(run: Run, persisted: PersistedRun, scope: R
   return true;
 }
 
-function journalUnmeteredAuthorization(run: Run): void {
-  appendRunEvent(run, "run.unmetered.authorized", {
+function buildUnmeteredAuthorizedEvent(run: Pick<Run, "runId" | "budgetScopeId" | "max_cost_usd">): RunJournalEvent {
+  return makeRunEvent(run, "run.unmetered.authorized", {
     budgetScopeId: run.budgetScopeId ?? null,
     maxCostUsd: run.max_cost_usd ?? null,
   });
+}
+
+function journalUnmeteredAuthorization(run: Run): void {
+  appendRunEvents(run, [buildUnmeteredAuthorizedEvent(run)]);
 }
 
 const CRASHED_ATTEMPT_REASON = "runner died before the attempt reported its result (crash, OOM, or SIGKILL)";
@@ -314,23 +315,19 @@ function selectDirectory(request: OpenRunRequest): SelectedDirectory {
   const fallbackStore = new FileRunStateStore({ context, ticket, pipeline: pipeline.name });
   const stateStore = request.stateStore ?? fallbackStore;
 
+  const fileBackedStore = stateStore as FileBackedStateStore;
+
   // A strict explicit selection already has a concrete directory and snapshot
   // path. The ordinary explicit-dir resolver creates missing directories, which
   // would turn a post-selection deletion into a fresh run.
   const strictExplicitSelection = explicitRunDir !== undefined && request.strictSnapshot !== undefined;
   const resolution = strictExplicitSelection
     ? undefined
-    : (stateStore as SelectionResolvingStore).resolveRunDirSelection?.(
-        pipeline.name,
-        ticket,
-        explicitRunDir,
-        fresh,
-        context,
-      );
+    : fileBackedStore.resolveRunDirSelection?.(pipeline.name, ticket, explicitRunDir, fresh, context);
   const dir =
     (strictExplicitSelection ? explicitRunDir : undefined) ??
     resolution?.dir ??
-    stateStore.resolveRunDir?.(pipeline.name, ticket, explicitRunDir, fresh, context) ??
+    fileBackedStore.resolveRunDir?.(pipeline.name, ticket, explicitRunDir, fresh, context) ??
     // A required-only adapter owns the authoritative snapshot but has no local
     // selector. Its compatibility scratch directory must not inspect or adopt
     // the filesystem's unrelated `latest` link.
@@ -373,13 +370,13 @@ function selectDirectory(request: OpenRunRequest): SelectedDirectory {
         }
         return diagnostic.snapshot;
       })()
-    : stateStore.readAt
-      ? stateStore.readAt(dir)
+    : fileBackedStore.readAt
+      ? fileBackedStore.readAt(dir)
       : // A store exposing its own run-directory resolver also owns the basename
         // lookup (an in-memory/file-compatible adapter contract). A
         // required-only injected store has no such locality, so resume through its
         // authoritative latest snapshot instead of the fallback filesystem dir.
-        stateStore.resolveRunDir
+        fileBackedStore.resolveRunDir
         ? stateStore.load(basename(dir))
         : fresh
           ? null
@@ -410,18 +407,23 @@ async function restore(request: OpenRunRequest, selected: SelectedDirectory, sav
   const authorized = applyUnmeteredAuthorization(run, saved, scope);
   const settled = settleCrashedAttempts(run);
   const resumed = run.status === "RUNNING";
-  if (resumed || moved || authorized || settled.length > 0) saveRun(run);
-  if (resumed) {
-    const { selection } = request;
-    appendRunEvent(run, "run.resumed", {
-      pipeline: run.pipeline,
-      steps: selection?.steps ? [...selection.steps] : null,
-      skip: selection?.skip ? [...selection.skip] : null,
-      until: selection?.until ?? null,
-    });
+  if (resumed || moved || authorized || settled.length > 0) {
+    const events: RunJournalEvent[] = [];
+    if (resumed) {
+      const { selection } = request;
+      events.push(
+        makeRunEvent(run, "run.resumed", {
+          pipeline: run.pipeline,
+          steps: selection?.steps ? [...selection.steps] : null,
+          skip: selection?.skip ? [...selection.skip] : null,
+          until: selection?.until ?? null,
+        }),
+      );
+    }
+    for (const { step, attempt } of settled) events.push(buildAttemptClosedEvent(run, step, attempt));
+    if (authorized) events.push(buildUnmeteredAuthorizedEvent(run));
+    saveRun(run, events);
   }
-  for (const { step, attempt } of settled) journalAttemptClosed(run, step, attempt);
-  if (authorized) journalUnmeteredAuthorization(run);
   return run;
 }
 
@@ -465,9 +467,11 @@ function create(request: OpenRunRequest, selected: SelectedDirectory): Run {
     steps: pipeline.steps.map((def) => makeRunStep(def)),
   };
 
-  saveRun(run);
-  appendRunEvent(run, "run.started", { pipeline: run.pipeline, ticket: run.ticket ?? null });
-  if (run.allow_unmetered === true) journalUnmeteredAuthorization(run);
+  const events: RunJournalEvent[] = [
+    makeRunEvent(run, "run.started", { pipeline: run.pipeline, ticket: run.ticket ?? null }),
+  ];
+  if (run.allow_unmetered === true) events.push(buildUnmeteredAuthorizedEvent(run));
+  saveRun(run, events);
   return run;
 }
 

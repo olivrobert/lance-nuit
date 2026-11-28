@@ -7,9 +7,6 @@ import { afterEach, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { closeLatestRun } from "../../src/entry/commands/closure.js";
-import { inspectTicket } from "../../src/entry/commands/diagnostics-readers.js";
-import { loadPipelineConfig } from "../../src/shared/env/config.js";
 import { readItem } from "../../src/dashboard/read-model/items.js";
 import { readRecap } from "../../src/dashboard/read-model/recap.js";
 import { readRunJourney } from "../../src/dashboard/read-model/run-journey.js";
@@ -27,6 +24,9 @@ import {
   writeRunLock,
 } from "../../src/dashboard/read-model/test-harness.js";
 import { buildPipelineContext } from "../../src/definition/pipeline/context.js";
+import { closeLatestRun } from "../../src/entry/commands/closure.js";
+import { inspectTicket } from "../../src/entry/commands/diagnostics-readers.js";
+import { loadPipelineConfig } from "../../src/shared/env/config.js";
 
 afterEach(() => cleanupTempDirs());
 
@@ -151,16 +151,10 @@ const RAW_READS =
   /\b(FileRunStateStore|FileRunEventStore|readRunSnapshot|readRunEvents|readRunSnapshotDiagnostic|resolveLatestRunSnapshot)\b|["'`](state\.json|events\.jsonl)["'`]/g;
 
 /**
- * The files outside the run record that still name a raw read, each with why.
- * Opening a run to execute it is the run record's (`openRun`): boot names none.
+ * Files outside the run record still allowed to name a raw read. Empty: every
+ * reader and store constructor goes through the run record facade.
  */
-const ALLOWED: Record<string, string[]> = {
-  "entry/composition/startup.ts": ["FileRunStateStore"],
-  "execution/step/pipeline-orchestration-child.ts": ["FileRunStateStore"],
-  // The default store `--inspect`, `--logs` and `clean` list snapshots from;
-  // each listed snapshot is then read through `readListedRun`.
-  "entry/commands/diagnostics-readers.ts": ["FileRunStateStore"],
-};
+const ALLOWED: Record<string, string[]> = {};
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

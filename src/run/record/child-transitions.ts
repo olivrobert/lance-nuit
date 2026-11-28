@@ -56,7 +56,7 @@ import type {
 } from "../persisted.js";
 import type { ChildRefView, OrchestrationView, RunStepView, RunView } from "../run.js";
 import { writable } from "./run.js";
-import { appendRunEvent } from "./run-journal.js";
+import { makeRunEvent } from "./run-journal.js";
 import { isSettledStatus } from "./run-predicates.js";
 import type { StrictSnapshotRead } from "./run-opening.js";
 import { saveRun } from "./run-repository.js";
@@ -240,16 +240,17 @@ export function recordChildStarted(
   const parent = writable(parentView);
   const ref = writable(refView);
   ref.startedAt ??= new Date().toISOString();
-  saveRun(parent);
-  appendRunEvent(parent, "pipeline.child.started", {
-    parentNodeId: step.id,
-    childRunId: child.runId ?? null,
-    childPipeline: child.pipeline,
-    childTicket: child.ticket ?? null,
-    rootRunId: child.rootRunId ?? null,
-    budgetScopeId: child.budgetScopeId ?? null,
-    maxCostUsd: child.max_cost_usd ?? null,
-  });
+  saveRun(parent, [
+    makeRunEvent(parent, "pipeline.child.started", {
+      parentNodeId: step.id,
+      childRunId: child.runId ?? null,
+      childPipeline: child.pipeline,
+      childTicket: child.ticket ?? null,
+      rootRunId: child.rootRunId ?? null,
+      budgetScopeId: child.budgetScopeId ?? null,
+      maxCostUsd: child.max_cost_usd ?? null,
+    }),
+  ]);
 }
 
 /** A call the node decided NOT to make, durably: resume must not reinterpret it. */
@@ -301,16 +302,17 @@ export function settleChild(
   const success = completedSuccessfully(child);
   ref.status = success ? "done" : "failed";
   ref.outcome = child.outcome;
-  saveRun(parent);
-  appendRunEvent(parent, "pipeline.child.finished", {
-    parentNodeId: step.id,
-    childRunId: child.runId ?? null,
-    childKey: ref.key,
-    status: ref.status,
-    accountedCostUsd: ref.accountedCostUsd,
-    deltaCostUsd: delta,
-    outcome: ref.outcome ?? null,
-  });
+  saveRun(parent, [
+    makeRunEvent(parent, "pipeline.child.finished", {
+      parentNodeId: step.id,
+      childRunId: child.runId ?? null,
+      childKey: ref.key,
+      status: ref.status,
+      accountedCostUsd: ref.accountedCostUsd,
+      deltaCostUsd: delta,
+      outcome: ref.outcome ?? null,
+    }),
+  ]);
   return success;
 }
 

@@ -85,9 +85,9 @@ export function readRunJourney(
 ): RunJourney | undefined {
   const resolved = resolveRun(projectName, ticket, options);
   if (!resolved) return undefined;
-  const { runDir, state, pipeline } = resolved.run;
-  const history = readRunHistory(runDir, state);
-  const treePathOf = (inRun: string): string => runTreePath(resolved.workItemDir, runDir, inRun);
+  const { logDir, state, pipeline } = resolved.run;
+  const history = readRunHistory(resolved.run);
+  const treePathOf = (inRun: string): string => runTreePath(resolved.workItemDir, logDir, inRun);
 
   const attempts: RunJourneyAttempt[] = [];
   for (const [stepId, stepAttempts] of history.attempts) {

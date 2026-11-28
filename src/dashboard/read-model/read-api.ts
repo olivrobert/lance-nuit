@@ -2,20 +2,16 @@
 // The read API's projection: every root run of every listed project, in the
 // shapes of `read-api.schema.ts`.
 //
-// It decides nothing about a run on its own. The status is the run record's
-// (`readRun`), the spend its ledger's (`runSpend`), how the run ended comes from
-// `run-facts.ts`, and the run a ticket is about from `latestRuns`: the readings
-// the morning box makes, so the dashboard and a reader of the API never
-// disagree on a run. What this module adds is the enumeration — every root run,
-// each read once by its real path, as the statistics read them — and the
-// filters.
+// It decides nothing about a run on its own. The status and enumeration are the
+// run record's (`listWorkItemRootRuns`), the spend its ledger's (`runSpend`),
+// and how the run ended comes from `run-facts.ts`: the readings the morning box
+// makes, so the dashboard and a reader of the API never disagree on a run. What
+// this module adds is the projection and the filters.
 //
 // Nothing is cached across calls: an answer is the disk as it is now.
 
-import { realpathSync } from "node:fs";
-import { basename } from "node:path";
 import type { HistoryEntry, PersistedRun, RunRead, Spend } from "../../run/index.js";
-import { awaitsHuman, listWorkItemRuns, readHistory, readRun, runSpend } from "../../run/index.js";
+import { awaitsHuman, listWorkItemRootRuns, readHistory, runSpend } from "../../run/index.js";
 import { readTicketTitle } from "./items.js";
 import { type ProjectEntry, type ReadModelOptions, readProjects, ticketUrl } from "./projects.js";
 import {
@@ -39,7 +35,7 @@ import {
   type RunStop,
   stopOf,
 } from "./run-facts.js";
-import { latestRuns, runsLocationOfProject, ticketDirectories, workItemDirOf } from "./runs.js";
+import { runsLocationOfProject, ticketDirectories, workItemDirOf } from "./runs.js";
 import type { ItemCost, RunRecapStep } from "./types.js";
 
 /** What a reader asked for. Every field narrows; none widens. */
@@ -56,24 +52,12 @@ export interface ApiRunFilters {
   limit: number;
 }
 
-/** A root run found on disk, before it is rendered. */
+/** A root run found in the run record, before it is rendered. */
 interface FoundRun {
   project: ProjectEntry;
   ticket: string;
-  pipeline: string;
   run: RunRead;
-  /** Real path of the run directory: the identity a link cannot fake. */
-  realDir: string;
   current: boolean;
-}
-
-function realPath(path: string): string | undefined {
-  try {
-    return realpathSync(path);
-  } catch {
-    // A run directory that vanished mid-scan has nothing left to show.
-    return undefined;
-  }
 }
 
 function text(value: string | undefined): string | undefined {
@@ -86,15 +70,9 @@ function updatedMs(state: PersistedRun): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-/** The run id the snapshot recorded, or the directory it sits in: the layout
- *  names a run directory after its run. */
-function runIdOf(found: Pick<FoundRun, "run" | "realDir">): string {
-  return text(found.run.state.runId) ?? basename(found.realDir);
-}
-
-/** A composed child: its spend is already in its parent's ledger. */
-function isChild(state: PersistedRun): boolean {
-  return typeof state.parentRunId === "string" && state.parentRunId.length > 0;
+/** The run id the snapshot recorded, or the run record's resolved id. */
+function runIdOf(found: Pick<FoundRun, "run">): string {
+  return text(found.run.state.runId) ?? found.run.runId;
 }
 
 /**
@@ -103,22 +81,12 @@ function isChild(state: PersistedRun): boolean {
  * `ticket` must be one of `ticketDirectories(project)`: it reaches a path.
  */
 function rootRunsOf(project: ProjectEntry, ticket: string): FoundRun[] {
-  const location = runsLocationOfProject(project);
-  const [selected] = latestRuns(project, ticket);
-  const currentDir = selected ? realPath(selected.runDir) : undefined;
-  const seen = new Set<string>();
-  const found: FoundRun[] = [];
-  for (const { pipeline, runDirs } of listWorkItemRuns(workItemDirOf(project, ticket))) {
-    for (const listed of runDirs) {
-      const realDir = realPath(listed);
-      if (!realDir || seen.has(realDir)) continue;
-      seen.add(realDir);
-      const run = readRun(realDir, location);
-      if (!run || isChild(run.state)) continue;
-      found.push({ project, ticket, pipeline, run, realDir, current: realDir === currentDir });
-    }
-  }
-  return found;
+  return listWorkItemRootRuns(runsLocationOfProject(project), ticket).map((run) => ({
+    project,
+    ticket,
+    run,
+    current: run.current,
+  }));
 }
 
 function matches(found: FoundRun, filters: ApiRunFilters): boolean {
@@ -198,7 +166,7 @@ async function apiRunOf(found: FoundRun, reads: ProjectReads): Promise<ApiRun> {
   // The decision is read as the work item stands today: it says nothing about
   // a run the ticket has moved past.
   const approval = current && stop?.subject ? await approvalOf(project, ticket, stop.subject) : undefined;
-  const closed = closureOf(run.runDir, state, status);
+  const closed = closureOf(run);
   const spend = runSpend(state);
   const activeMs = spend.durationMs !== undefined && spend.durationMs >= 0 ? spend.durationMs : undefined;
   const title = titleOf(found, reads);
@@ -209,7 +177,7 @@ async function apiRunOf(found: FoundRun, reads: ProjectReads): Promise<ApiRun> {
   return {
     project: project.name,
     ticket,
-    pipeline: found.pipeline,
+    pipeline: run.pipeline,
     runId,
     current,
     ...(title ? { title } : {}),
@@ -289,7 +257,7 @@ export async function readApiRun(
   if (!found) return undefined;
 
   const run = await apiRunOf(found, projectReads(project, new Map()));
-  const steps = recapStepsOf(project, found.run.runDir, found.run.state, found.run.interrupted).map(apiStepOf);
+  const steps = recapStepsOf(project, found.run, found.run.interrupted).map(apiStepOf);
   // `report.json` belongs to the work item, and is valid only for the run it names.
   const report = found.current ? readReport(project.name, ticket, options) : undefined;
   return {

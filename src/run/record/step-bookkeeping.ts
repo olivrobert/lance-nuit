@@ -15,7 +15,7 @@
 import type { AgentSession } from "../../contracts/backends.js";
 import type { RunStepView, RunView } from "../run.js";
 import { writable } from "./run.js";
-import { appendRunEvent } from "./run-journal.js";
+import { appendRunEvent, makeRunEvent } from "./run-journal.js";
 import { saveRun } from "./run-repository.js";
 
 /** The quota a retry loop draws on. Reruns and repair passes share `retries`;
@@ -110,11 +110,12 @@ export interface RecordedDecision {
  *  decision that is not a rejection is journaled as an approval. */
 export function recordDecision(runView: RunView, recorded: RecordedDecision): void {
   const run = writable(runView);
-  saveRun(run);
-  appendRunEvent(run, "decision.recorded", {
-    subject: recorded.subject,
-    decision: recorded.decision === "rejected" ? "rejected" : "approved",
-    ...(recorded.reason !== undefined ? { reason: recorded.reason } : {}),
-    ...(recorded.round !== undefined ? { round: recorded.round } : {}),
-  });
+  saveRun(run, [
+    makeRunEvent(run, "decision.recorded", {
+      subject: recorded.subject,
+      decision: recorded.decision === "rejected" ? "rejected" : "approved",
+      ...(recorded.reason !== undefined ? { reason: recorded.reason } : {}),
+      ...(recorded.round !== undefined ? { round: recorded.round } : {}),
+    }),
+  ]);
 }
