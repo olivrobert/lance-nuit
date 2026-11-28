@@ -6,9 +6,10 @@
 // lets a bundle regress what the host already holds.
 
 import type { Database } from "bun:sqlite";
-import { basename, isAbsolute, normalize } from "node:path";
+import { isAbsolute, normalize } from "node:path";
 import { z } from "zod";
 import { isLogicalSegment } from "../../shared/language/artifact-ports.js";
+import { orderRemaps, type ProjectRemap, remapPlacement } from "./project-remap.js";
 import {
   importRunEventRows,
   listRunRows,
@@ -150,45 +151,28 @@ export function serializeRunsBundle(bundle: RunsBundle): string {
   return `${JSON.stringify(bundle)}\n`;
 }
 
-export interface ProjectRemap {
-  readonly from: string;
-  readonly to: string;
-}
-
-/** `path` moved under the first remap whose `from` contains it, or `null`. */
-function remapPath(path: string, remaps: readonly ProjectRemap[]): string | null {
-  for (const { from, to } of remaps) {
-    if (path === from) return to;
-    if (path.startsWith(`${from}/`)) return `${to}${path.slice(from.length)}`;
-  }
-  return null;
-}
-
-function projectNameOf(root: string): string {
-  return basename(root) || root;
-}
-
 /** Move the runs and scans of a project exported elsewhere under its root on this host. */
 export function remapRunsBundle(bundle: RunsBundle, remaps: readonly ProjectRemap[]): RunsBundle {
   if (remaps.length === 0) return bundle;
-  // Longest `from` first, so a nested project is not captured by its parent.
-  const ordered = [...remaps].sort((a, b) => b.from.length - a.from.length);
+  const ordered = orderRemaps(remaps);
   return {
     ...bundle,
     runs: bundle.runs.map((run) => {
-      const projectRoot = remapPath(run.projectRoot, ordered);
-      const logDir = run.logDir === null ? null : (remapPath(run.logDir, ordered) ?? run.logDir);
-      const cwd = run.state.cwd === undefined ? undefined : remapPath(run.state.cwd, ordered);
+      const placed = remapPlacement(
+        { projectRoot: run.projectRoot, projectName: run.projectName, logDir: run.logDir, cwd: run.state.cwd },
+        ordered,
+      );
       return {
         ...run,
-        ...(projectRoot !== null ? { projectRoot, projectName: projectNameOf(projectRoot) } : {}),
-        logDir,
-        state: cwd ? { ...run.state, cwd } : run.state,
+        projectRoot: placed.projectRoot,
+        projectName: placed.projectName,
+        logDir: placed.logDir,
+        state: placed.cwd === run.state.cwd ? run.state : { ...run.state, cwd: placed.cwd },
       };
     }),
     scans: bundle.scans.map((scan) => {
-      const projectRoot = remapPath(scan.projectRoot, ordered);
-      return projectRoot === null ? scan : { ...scan, projectRoot, projectName: projectNameOf(projectRoot) };
+      const placed = remapPlacement({ ...scan, logDir: null, cwd: undefined }, ordered);
+      return { ...scan, projectRoot: placed.projectRoot, projectName: placed.projectName };
     }),
   };
 }

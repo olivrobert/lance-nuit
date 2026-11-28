@@ -125,6 +125,9 @@ describe("openRunsDb and withRunsDb", () => {
     expect(() => openRunsDb({ path: dbPath, readonly: true })).toThrow(FutureSchemaVersionError);
   });
 
+  // The start barrier makes the three first opens collide for sure: staggered
+  // cold boots used to hide the journal mode switch answering SQLITE_BUSY. The
+  // timeout bounds the boots on a loaded machine, not the writes.
   test("supports concurrent writes from 3 Bun subprocesses under WAL without SQLITE_BUSY", async () => {
     const dir = makeTempDir("ln-db-wal-");
     const dbPath = join(dir, "concurrent.sqlite");
@@ -135,6 +138,8 @@ describe("openRunsDb and withRunsDb", () => {
       const dbPath = process.argv[1];
       const workerId = process.argv[2];
       const count = Number(process.argv[3]);
+      process.stdout.write("ready\\n");
+      await Bun.stdin.text();
       for (let i = 0; i < count; i += 1) {
         withRunsDb({ path: dbPath }, (db) => {
           db.exec("BEGIN IMMEDIATE");
@@ -159,10 +164,14 @@ describe("openRunsDb and withRunsDb", () => {
     const writesPerWorker = 20;
     const workers = [0, 1, 2].map((index) =>
       Bun.spawn([process.execPath, "-e", workerScript, dbPath, `w${index}`, String(writesPerWorker)], {
+        stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
       }),
     );
+
+    await Promise.all(workers.map((proc) => proc.stdout.getReader().read()));
+    for (const proc of workers) proc.stdin.end();
 
     const results = await Promise.all(
       workers.map(async (proc) => {
@@ -181,7 +190,7 @@ describe("openRunsDb and withRunsDb", () => {
       return db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM runs").get()?.c ?? 0;
     });
     expect(total).toBe(3 * writesPerWorker);
-  });
+  }, 60_000);
 });
 
 test("applySignalBusyTimeout: every later connection of the process waits briefly", async () => {

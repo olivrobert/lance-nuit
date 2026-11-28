@@ -1,8 +1,18 @@
 // What other contexts may import from this one: re-exports only, every name with a caller outside.
 // `module-<context>-entry-only` in `.dependency-cruiser.cjs` holds the rule.
-export type { BundleRun, BundleScan, ProjectRemap, RunsBundle, RunsBundleImport } from "./db/index.js";
+export type {
+  BundleRun,
+  BundleScan,
+  LatestConflict,
+  ProjectRemap,
+  RebindOutcome,
+  RunsBundle,
+  RunsBundleImport,
+  RunsPurge,
+} from "./db/index.js";
 export {
   applySignalBusyTimeout,
+  backupRunsDb,
   bundleMetrics,
   exportRunsBundle,
   importBundleRun,
@@ -11,8 +21,11 @@ export {
   judgeBundleScan,
   MAX_RUNS_BUNDLE_BYTES,
   parseRunsBundle,
+  previewRunsPurge,
+  purgeRuns,
   RunsBundleError,
   readRunRow,
+  rebindProjectRoot,
   remapRunsBundle,
   resolveProjectRoot,
   resolveRunsDbPath,
@@ -146,6 +159,7 @@ export {
   stopRun,
   strictCostAccountingFor,
   updateStep,
+  VERDICT_STATUSES,
   wouldResumeLatest,
 } from "./record/index.js";
 export type {

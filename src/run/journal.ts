@@ -1,10 +1,9 @@
 //
-// Contract of the run journal (`events.jsonl`).
+// Contract of the run journal (the `run_events` rows of the runs database).
 //
-// The journal is append-only and doubles as the live feed, so one file
-// interleaves three kinds of line: the journal events below, the `RunnerEvent`
-// lines the live feed writes, and raw backend stream lines. Only the first kind
-// is contracted here; the other two are read back as `unknown` entries and kept.
+// The journal is append-only. Only the events below are contracted here; a
+// payload of another type is read back as an `unknown` entry and kept. The live
+// feed (`feed.jsonl`) is a separate file, outside this contract.
 //
 // Reading is tolerant and writing is strict: `run/record/journal-schema.ts` validates
 // a line against the union and never discards it, `run/record/run-journal.ts` appends

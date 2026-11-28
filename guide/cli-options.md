@@ -2,7 +2,7 @@
 
 Source of truth: the `FLAGS` registry in `entry/cli-options.ts`, which drives the
 parser (`entry/cli/parse.ts`) and `runner --help`. The `pipeline` wrapper maps `run`, `single`, `inspect`, `logs`,
-`clean`, `worktree clean`, `stats`, `export-runs`, `import-runs`, `migrate-runs`, `runs`, `typecheck`, `lint`, `create`, `approve`, `reject`, `close`, `reopen`, and `list` to these
+`clean`, `worktree clean`, `stats`, `export-runs`, `import-runs`, `migrate-runs`, `db backup`, `db rebind`, `runs`, `typecheck`, `lint`, `create`, `approve`, `reject`, `close`, `reopen`, and `list` to these
 flags.
 
 | Option | Alias | Description |
@@ -42,22 +42,27 @@ flags.
 | `--run <runId>` | | Explicitly resume a run, or filter `--inspect`/`--logs` |
 | `--pipeline <name>` with `--inspect` | | Keep the runs of that pipeline name, a composed child whose parent runs another pipeline included. A path, as `-p` takes it, keeps the runs started from that file and those of the pipeline named after it |
 | `--step <id>` | | Filter `--logs` (for example `tests`) |
-| `--clean` | | Remove old step logs; requires `--logs-only` |
+| `--clean` | | Clean old runs; requires `--logs-only` (their step logs) or `--db` (their rows in the runs database) |
 | `--logs-only` | | With `--clean`, remove only step log files (snapshots/history are preserved) |
+| `--db` | | With `--clean`, purge from the runs database the finished runs older than `--older-than` (required), whole lineages only, with their journal and lock, and the scans finished before the same instant. A run held by a live process or without a verdict is kept with its lineage. Exclusive with `--logs-only`; takes no ticket. See [Operating the runs database](persistence.md#operating-the-runs-database) |
+| `--missing-projects` | | With `clean --db`, purge only the projects whose root no longer exists on disk |
+| `--with-logs` | | With `clean --db`, also remove the log directories of the purged runs (only a directory named after its run) |
 | `--older-than <duration>` | | With `--clean`, age threshold such as `30d` or `12h` |
-| `--keep-failed` | | With `--clean`, preserve logs from failed, stopped and interrupted runs, a run whose runner died without a verdict included |
+| `--keep-failed` | | With `--clean`, preserve failed, stopped and interrupted runs (their logs with `--logs-only`, their rows with `--db`), a run whose runner died without a verdict included |
 | `--stats` | | Subcommand: summarize the project's runs from the runs database — status, cost, tokens, failing phases, per-profile spend |
 | `--since <duration>` | | With `--stats`, keep runs started within `30d`, `12h`, `45m`... A run with no start timestamp is excluded. With `export-runs`, an ISO date or instant: keep the runs updated since then |
 | `--failures` | | With `--stats`, keep only runs that did not pass |
 | `--include-children` | | With `--stats`, also count nested runs. Excluded by default: a child's usage is already folded into its parent, so counting both doubles the spend |
 | `--export-runs` | | Internal form of `lancenuit export-runs`: write the runs, journals and scans of the runs database as a JSON bundle, to stdout unless `--out` names a file. See [Moving runs between machines](persistence.md#moving-runs-between-machines) |
-| `--project <path>` | | With `export-runs`, export the runs of this project only (resolved to its canonical root); repeat it for several. Without it, every project is exported |
+| `--project <path>` | | With `export-runs` or `clean --db`, cover this project only (resolved to its canonical root); repeat it for several. Without it, every project is covered |
 | `--out <file>` | | With `export-runs`, write the bundle to this file instead of stdout |
 | `--import-runs` | | Internal form of `lancenuit import-runs <file>`: merge a runs bundle into the runs database. Idempotent; a run the database updated past the bundle is kept, and prints `imported runs: N (updated U, skipped S), events: E, scans: K` |
 | `--remap-project <from>=<to>` | | With `import-runs`, store the runs of project `<from>` under `<to>`: project root, project name (the basename of `<to>`), log directories and snapshot `cwd` under `<from>`. Repeatable |
 | `--migrate-runs` | | Internal form of `lancenuit migrate-runs`: import the runs recorded in files before the runs database. See [Importing the former run files](persistence.md#importing-the-former-run-files) |
 | `--root <dir>` | | With `migrate-runs`, a directory searched for projects (a directory holding `.lance-nuit/`, four levels deep at most); repeatable. Default: the current directory |
-| `--dry-run` | | With `migrate-runs`, report what would be imported without writing anything |
+| `--dry-run` | | With `migrate-runs` or `clean --db`, report what would change without writing anything |
+| `--db-backup` | | Internal form of `lancenuit db backup <file>`: write a consistent copy of the runs database (`VACUUM INTO`), never over an existing file |
+| `--db-rebind` | | Internal form of `lancenuit db rebind <old-root> <new-root>` (`<old-root> --db-rebind --to <new-root>`): move the runs and scans of a project moved on disk, in one transaction. Refused while a live runner holds one of its runs, or when the new root already selects a `latest` run of the same work item and pipeline |
 | `--runs` | | Internal form of `lancenuit runs`: print the runs of the runs database in the versioned shape of [the run list](read-api.md#run-list-for-applications). Requires `--json`; `--run <runId>` keeps one run |
 | `--origin <name>` | | With `runs`, keep the runs this origin (`LANCENUIT_ORIGIN`) last started or resumed |
 | `--json` | | With `runs`, print JSON, the only output it has |
@@ -84,6 +89,9 @@ lancenuit stats --failures --limit 20
 lancenuit export-runs --project /srv/project --out /tmp/runs-bundle.json
 lancenuit import-runs /tmp/runs-bundle.json --remap-project /srv/project=$HOME/night/run-42
 lancenuit migrate-runs --root ~/app --root ~/www --dry-run
+lancenuit db backup ~/backups/runs.sqlite
+lancenuit db rebind ~/www/shop ~/app/shop
+lancenuit clean --db --older-than 180d --keep-failed --with-logs --dry-run
 lancenuit runs --json --origin chief:thread-42
 lancenuit lint -p release
 lancenuit types install

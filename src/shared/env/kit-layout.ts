@@ -11,8 +11,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KIT_DIR } from "./kit-paths.js";
 
-/** Cross-run telemetry: history, rate table, scan records. A worktree links it
- *  back to the main clone, so it outlives the worktree. */
+/** Cross-run files: the rate table (`pricing.json`), and the history and scan
+ *  records written before the runs database. A worktree links it back to the
+ *  main clone, so a run there reads the main clone's rate table. */
 export const HISTORY_DIR = "pipeline-history";
 /** Per-checkout runner state: the project run lock. Never shared with a worktree. */
 export const RUNNER_STATE_DIR = "run";
@@ -37,7 +38,7 @@ export function historyDir(root: string): string {
   return kitPath(root, HISTORY_DIR);
 }
 
-/** The central run history `lancenuit stats` reads. */
+/** The former central run history, read only by `migrate-runs`. */
 export function historyFilePath(root: string): string {
   return join(historyDir(root), "runs.jsonl");
 }

@@ -4,7 +4,7 @@ import type { ActivityRunnerEvent, ContextRunnerEvent } from "./events.js";
 // PURE builders (no I/O) of the stream telemetry every backend publishes. Each
 // backend measures the occupancy off its own stream; these only shape the events.
 
-/** Build a context event (written to the events.jsonl journal). */
+/** Build a context event (appended to the run journal). */
 export function contextEvent(
   occupancy: number,
   window: number,

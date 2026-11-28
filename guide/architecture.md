@@ -612,6 +612,14 @@ invocation would resume, `listWorkItemRootRuns` for the runs a work item holds,
 `bindChildRunDir` to allocate and bind a child run, and `attemptCommandPath`
 for the command kept beside an attempt log.
 
+Inside `run/db/`, every write of a `runs` row goes through `runs-table.ts`, and
+the operations on the database as a whole through `runs-maintenance.ts`: the hot
+backup (`VACUUM INTO`), the rebinding of a moved project and the purge of old
+finished lineages, each in one `BEGIN IMMEDIATE` transaction. A project root moves
+by one rule, `project-remap.ts`, shared by `db rebind` and
+`import-runs --remap-project`. The commands (`entry/commands/runs-db.ts`) resolve
+paths, judge statuses and remove log directories; the SQL stays in `run/db/`.
+
 The run record — snapshot, journal, attempt logs, transitions, cost ledger and
 budget — is the `src/run/record/` module: code outside it imports
 `run/record/index.ts` only, and the files named below are its internals.

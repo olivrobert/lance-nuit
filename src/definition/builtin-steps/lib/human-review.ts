@@ -322,7 +322,7 @@ class ReviewRules<T> {
     return !(await decisionMatchesArtifact(ctx, subject, this.opts.artifact));
   }
 
-  /** What the stop is about, for a reader of `state.json` that must not parse the
+  /** What the stop is about, for a reader of the run snapshot that must not parse the
    *  console sentence: the subject that lifts it, the artifact under review, the
    *  expected recovery, and the reason as the exit point wrote it. */
   stopInfo(detail: string, subject: string | undefined): RunStopState {

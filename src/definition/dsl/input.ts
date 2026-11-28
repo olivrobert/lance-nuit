@@ -119,7 +119,7 @@ const ANONYMOUS_PREDICATE_NAMES = new Set(["", "when", "if", "unless", "predicat
  * A predicate returning a `boolean` carries no `reason`: without this complement the
  * reason falls back to a constant (`entry condition not satisfied`) identical for
  * every guard of the pipeline, and the information is destroyed at the point of
- * production — `events.jsonl` knows no more than the terminal.
+ * production — the run journal knows no more than the terminal.
  *
  * A named predicate (`amendApplies`) gives its name; an inline lambda gives its
  * source, flattened onto one line and truncated.
@@ -146,7 +146,7 @@ function predicateCondition(
         const result = normalizePredicateResult(await predicate(ctx));
         if (passWhen ? result.ok : !result.ok) return { action: "pass" };
         // The predicate did not say why: naming the guard beats the DSL's bare
-        // constant, and this very string is what lands in `events.jsonl`. An
+        // constant, and this very string is what lands in the run journal. An
         // author-supplied reason is left alone — it already names its guard.
         const reason =
           result.reason ??

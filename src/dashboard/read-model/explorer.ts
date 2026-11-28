@@ -127,8 +127,11 @@ function sectionRank(name: string): number {
   return rank < 0 ? SECTION_ORDER.length : rank;
 }
 
-interface Budget {
-  left: number;
+/** The nodes of one walk and the entries still allowed after it: the budget is
+ *  threaded through the calls rather than decremented in place. */
+interface Listing {
+  readonly nodes: TreeNode[];
+  readonly left: number;
 }
 
 /** The write lock of `artifacts/lock.json` and its temporary files: runner
@@ -145,15 +148,15 @@ function isLockScratch(lockPath: string | undefined, dir: string, name: string):
  * leaves the directory it is meant to describe. Dot entries are skipped too:
  * tool bookkeeping, not something a human reviews.
  */
-function walk(root: string, dir: string, depth: number, budget: Budget, prefix = ""): TreeNode[] {
-  if (depth > MAX_DEPTH || budget.left <= 0) return [];
+function walk(root: string, dir: string, depth: number, budget: number, prefix = ""): Listing {
+  if (depth > MAX_DEPTH || budget <= 0) return { nodes: [], left: budget };
 
   let entries: Dirent[];
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
     // An unreadable directory contributes nothing; the rest of the tree stands.
-    return [];
+    return { nodes: [], left: budget };
   }
 
   const lockPath = prefix === "" ? workItemLayout(root).lockPath : undefined;
@@ -170,20 +173,18 @@ function walk(root: string, dir: string, depth: number, budget: Budget, prefix =
     });
 
   const nodes: TreeNode[] = [];
+  let left = budget;
   for (const entry of ordered) {
-    if (budget.left <= 0) break;
+    if (left <= 0) break;
     if (!entry.isDirectory() && !entry.isFile()) continue;
-    budget.left -= 1;
+    left -= 1;
 
     const absolute = join(dir, entry.name);
     const path = treePath(root, absolute, prefix);
     if (entry.isDirectory()) {
-      const directory: TreeDirectory = {
-        kind: "directory",
-        name: entry.name,
-        path,
-        children: walk(root, absolute, depth + 1, budget, prefix),
-      };
+      const inner = walk(root, absolute, depth + 1, left, prefix);
+      left = inner.left;
+      const directory: TreeDirectory = { kind: "directory", name: entry.name, path, children: inner.nodes };
       nodes.push(directory);
     } else {
       const file: TreeFile = {
@@ -196,7 +197,7 @@ function walk(root: string, dir: string, depth: number, budget: Budget, prefix =
       nodes.push(file);
     }
   }
-  return nodes;
+  return { nodes, left };
 }
 
 function findFile(nodes: readonly TreeNode[], path: string): TreeFile | undefined {
@@ -292,8 +293,8 @@ export function readTree(
 
   const root = resolved.workItemDir;
   const logDir = resolved.run.logDir;
-  const budget: Budget = { left: MAX_ENTRIES };
-  const children = walk(root, root, 0, budget);
+  const tree = walk(root, root, 0, MAX_ENTRIES);
+  const children = tree.nodes;
 
   const detached = logDirOutside(root, logDir);
   if (detached) {
@@ -301,7 +302,7 @@ export function readTree(
       kind: "directory",
       name: RUN_PREFIX,
       path: RUN_PREFIX,
-      children: walk(logDir, logDir, 1, budget, RUN_PREFIX),
+      children: walk(logDir, logDir, 1, tree.left, RUN_PREFIX).nodes,
     });
   }
 

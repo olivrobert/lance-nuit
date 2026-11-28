@@ -44,6 +44,11 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
     runsList: false,
     json: false,
     dryRun: false,
+    dbBackup: false,
+    dbRebind: false,
+    db: false,
+    missingProjects: false,
+    withLogs: false,
     typecheck: false,
     typesInstall: false,
     create: false,
@@ -207,8 +212,8 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
       "--run and --fresh are mutually exclusive: one resumes a specific run, the other starts from scratch.",
     );
   }
-  if ((args.logsOnly || args.olderThan || args.keepFailed) && !args.clean) {
-    throw new CliError("--logs-only, --older-than, and --keep-failed require --clean.");
+  if ((args.logsOnly || args.olderThan || args.keepFailed || args.db) && !args.clean) {
+    throw new CliError("--logs-only, --db, --older-than, and --keep-failed require --clean.");
   }
   // The dashboard serves every listed project at once, so a ticket would name
   // something it does not act on, and a port belongs to the socket it binds.
@@ -278,20 +283,31 @@ export function parseRunnerArgs(argv: string[]): RunnerArgs {
 
 /** The runs database commands: each takes its own options and no run option. */
 function checkRunsDatabaseCommands(args: RunnerArgs): void {
-  if ((args.projects || args.out !== undefined) && !args.exportRuns) {
-    throw new CliError("--project and --out require export-runs.");
+  const purge = args.clean && args.db;
+  if (args.projects && !args.exportRuns && !purge) {
+    throw new CliError("--project requires export-runs or clean --db.");
+  }
+  if (args.out !== undefined && !args.exportRuns) {
+    throw new CliError("--out requires export-runs.");
   }
   if (args.remapProjects && !args.importRuns) {
     throw new CliError("--remap-project requires import-runs.");
   }
-  if ((args.roots || args.dryRun) && !args.migrateRuns) {
-    throw new CliError("--root and --dry-run require migrate-runs.");
+  if (args.roots && !args.migrateRuns) {
+    throw new CliError("--root requires migrate-runs.");
   }
+  if (args.dryRun && !args.migrateRuns && !purge) {
+    throw new CliError("--dry-run requires migrate-runs or clean --db.");
+  }
+  checkDatabaseOperations(args);
   if ((args.origin !== undefined || args.json) && !args.runsList) {
     throw new CliError("--origin and --json require runs.");
   }
-  if ([args.exportRuns, args.importRuns, args.migrateRuns, args.runsList].filter(Boolean).length > 1) {
-    throw new CliError("export-runs, import-runs, migrate-runs, and runs are mutually exclusive.");
+  const commands = [args.exportRuns, args.importRuns, args.migrateRuns, args.runsList, args.dbBackup, args.dbRebind];
+  if (commands.filter(Boolean).length > 1) {
+    throw new CliError(
+      "export-runs, import-runs, migrate-runs, runs, db backup, and db rebind are mutually exclusive.",
+    );
   }
   if (args.runsList && (args.ticket || args.fresh)) {
     throw new CliError("runs does not take a positional argument or --fresh.");
@@ -301,6 +317,32 @@ function checkRunsDatabaseCommands(args: RunnerArgs): void {
   }
   if ((args.exportRuns || args.migrateRuns) && args.ticket) {
     throw new CliError(`${args.exportRuns ? "export-runs" : "migrate-runs"} does not take a positional argument.`);
+  }
+}
+
+/** `db backup`, `db rebind` and `clean --db`: operations on the runs database as a whole. */
+function checkDatabaseOperations(args: RunnerArgs): void {
+  if (args.dbBackup && !args.ticket) {
+    throw new CliError("db backup requires the file to write.");
+  }
+  if (args.rebindTo !== undefined && !args.dbRebind) {
+    throw new CliError("--to requires db rebind.");
+  }
+  if (args.dbRebind && (!args.ticket || args.rebindTo === undefined)) {
+    throw new CliError("db rebind requires the old and the new project root.");
+  }
+  if ((args.missingProjects || args.withLogs) && !(args.clean && args.db)) {
+    throw new CliError("--missing-projects and --with-logs require clean --db.");
+  }
+  if (!args.db) return;
+  if (args.logsOnly) {
+    throw new CliError("clean --db and --logs-only are mutually exclusive: one purges runs, the other their logs.");
+  }
+  if (args.ticket) {
+    throw new CliError("clean --db does not take a positional argument: use --project to narrow it.");
+  }
+  if (args.olderThan === undefined) {
+    throw new CliError("clean --db requires --older-than <age>.");
   }
 }
 

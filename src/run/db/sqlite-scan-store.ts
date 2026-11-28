@@ -259,6 +259,36 @@ export function readScanRecord(db: Database, scanId: string): ScanRecord | null 
   return parseScanRecord(row.record_json);
 }
 
+/** A scan as `db rebind` and the purge judge it, read from its columns so a
+ *  record the schema no longer accepts is still moved or purged. */
+export interface ScanPlacementRow {
+  readonly scanId: string;
+  readonly projectRoot: string;
+  readonly finishedAt: string | null;
+}
+
+export function listScanPlacements(db: Database): ScanPlacementRow[] {
+  return db
+    .query<{ scan_id: string; project_root: string; finished_at: string | null }, []>(
+      "SELECT scan_id, project_root, finished_at FROM scans",
+    )
+    .all()
+    .map((raw) => ({ scanId: raw.scan_id, projectRoot: raw.project_root, finishedAt: raw.finished_at }));
+}
+
+export function relocateScan(db: Database, scanId: string, projectRoot: string, projectName: string): boolean {
+  return (
+    db
+      .query("UPDATE scans SET project_root = ?, project_name = ? WHERE scan_id = ?")
+      .run(projectRoot, projectName, scanId).changes > 0
+  );
+}
+
+/** Remove the scan with its tickets. */
+export function deleteScan(db: Database, scanId: string): boolean {
+  return db.query("DELETE FROM scans WHERE scan_id = ?").run(scanId).changes > 0;
+}
+
 interface ScanRow {
   scan_id: string;
   project_root: string;

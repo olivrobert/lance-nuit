@@ -114,8 +114,20 @@ export interface RunnerArgs {
   migrateRuns: boolean;
   /** With --migrate-runs, the directories searched for projects (default: cwd). */
   roots?: string[];
-  /** With --migrate-runs, report what would be imported without writing. */
+  /** With --migrate-runs or --clean --db, report what would change without writing. */
   dryRun: boolean;
+  /** Copy the runs database to the file named by the positional argument, then exit. */
+  dbBackup: boolean;
+  /** Move the runs of the project root named by the positional argument to --to, then exit. */
+  dbRebind: boolean;
+  /** With --db-rebind, the project's new root. */
+  rebindTo?: string;
+  /** With --clean, purge old finished runs from the runs database instead of logs. */
+  db: boolean;
+  /** With --clean --db, purge only the projects whose root is gone from the disk. */
+  missingProjects: boolean;
+  /** With --clean --db, also remove the log directories of the purged runs. */
+  withLogs: boolean;
   /** Print the runs of the runs database as versioned JSON, then exit. */
   runsList: boolean;
   /** With --runs, keep the runs this origin last started or resumed. */
@@ -366,7 +378,12 @@ export const FLAGS: FlagSpec[] = [
     desc: "Target a specific runId: explicitly resume a run, or filter --inspect / --logs.",
   },
   { long: "--step", key: "step", kind: "string", desc: "Filter a step for --logs (e.g. quality.tests)." },
-  { long: "--clean", key: "clean", kind: "boolean", desc: "Clean logs from old runs; never modify pipeline-history." },
+  {
+    long: "--clean",
+    key: "clean",
+    kind: "boolean",
+    desc: "Clean old runs: their step logs (--logs-only) or their rows in the runs database (--db).",
+  },
   {
     long: "--worktree-clean",
     key: "worktreeClean",
@@ -422,7 +439,7 @@ export const FLAGS: FlagSpec[] = [
     long: "--project",
     key: "projects",
     kind: "repeated",
-    desc: "With export-runs, a project to export; repeat it for several (default: every project).",
+    desc: "With export-runs or clean --db, a project to cover; repeat it for several (default: every project).",
   },
   { long: "--out", key: "out", kind: "string", desc: "With export-runs, the bundle file to write (default: stdout)." },
   {
@@ -455,7 +472,40 @@ export const FLAGS: FlagSpec[] = [
     long: "--dry-run",
     key: "dryRun",
     kind: "boolean",
-    desc: "With migrate-runs, report what would be imported without writing anything.",
+    desc: "With migrate-runs or clean --db, report what would change without writing anything.",
+  },
+  {
+    long: "--db-backup",
+    key: "dbBackup",
+    kind: "boolean",
+    hidden: true,
+    desc: "Copy the runs database (`lancenuit db backup <file>`).",
+  },
+  {
+    long: "--db-rebind",
+    key: "dbRebind",
+    kind: "boolean",
+    hidden: true,
+    desc: "Move the runs of a moved project (`lancenuit db rebind <old-root> <new-root>`).",
+  },
+  { long: "--to", key: "rebindTo", kind: "string", hidden: true, desc: "With --db-rebind, the project's new root." },
+  {
+    long: "--db",
+    key: "db",
+    kind: "boolean",
+    desc: "With --clean, purge old finished runs and scans from the runs database (--older-than required).",
+  },
+  {
+    long: "--missing-projects",
+    key: "missingProjects",
+    kind: "boolean",
+    desc: "With clean --db, purge only the projects whose root no longer exists on disk.",
+  },
+  {
+    long: "--with-logs",
+    key: "withLogs",
+    kind: "boolean",
+    desc: "With clean --db, also remove the log directories of the purged runs.",
   },
   {
     long: "--runs",
@@ -477,7 +527,7 @@ export const FLAGS: FlagSpec[] = [
     long: "--keep-failed",
     key: "keepFailed",
     kind: "boolean",
-    desc: "With --clean, keep logs from failed or interrupted runs.",
+    desc: "With --clean, keep failed, stopped or interrupted runs.",
   },
   { long: "--help", short: "-h", key: "help", kind: "boolean", global: true, desc: "Display this help." },
   {

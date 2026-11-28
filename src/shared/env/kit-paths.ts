@@ -63,7 +63,7 @@ export function projectKitDir(cwd: string = process.cwd()): string {
  * `runner.lock` — is `cwd` joined to `.lance-nuit`. A shell whose directory sits in
  * an existing kit (a `cd` into `work-items/PROJ-1/artifacts` left in place by an
  * earlier command) therefore builds a SECOND, nested kit instead of failing: the run
- * writes its own history, its lock is invisible to the real one, and it dies later on
+ * writes its own work items and logs, its lock is invisible to the real one, and it dies later on
  * an artifact whose path contains `.lance-nuit` twice.
  *
  * `null` when `cwd` is legitimate. A worktree lives under `~/.lance-nuit/worktrees/`

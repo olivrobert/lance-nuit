@@ -133,6 +133,30 @@ case "$VERB" in
   migrate-runs)
     exec "$RUNNER_BIN" "$RUNNER_ENTRY" --migrate-runs "$@"
     ;;
+  db)
+    # The runner keeps one positional argument: each operand count is checked
+    # here, so an extra one is refused rather than silently dropped.
+    case "${1:-}" in
+      backup)
+        if [[ $# -ne 2 ]]; then
+          echo "Usage: lancenuit db backup <file>" >&2
+          exit 1
+        fi
+        exec "$RUNNER_BIN" "$RUNNER_ENTRY" "$2" --db-backup
+        ;;
+      rebind)
+        if [[ $# -ne 3 ]]; then
+          echo "Usage: lancenuit db rebind <old-root> <new-root>" >&2
+          exit 1
+        fi
+        exec "$RUNNER_BIN" "$RUNNER_ENTRY" "$2" --db-rebind --to "$3"
+        ;;
+      *)
+        echo "Usage: lancenuit db backup <file> | lancenuit db rebind <old-root> <new-root>" >&2
+        exit 1
+        ;;
+    esac
+    ;;
   runs)
     exec "$RUNNER_BIN" "$RUNNER_ENTRY" --runs "$@"
     ;;

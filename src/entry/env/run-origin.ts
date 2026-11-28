@@ -8,18 +8,13 @@ import { recordOriginOf } from "../../run/index.js";
 import { errorMessage } from "../../shared/lib/errors.js";
 import { log } from "../../shared/runtime/logging.js";
 
-export const RUN_ORIGIN_VARIABLE = "LANCENUIT_ORIGIN";
+const RUN_ORIGIN_VARIABLE = "LANCENUIT_ORIGIN";
 
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
 
 /** Best effort: a run never stops because its origin could not be recorded.
- *  Returns the origin recorded, `null` when none was. `_now` is kept for the
- *  callers of the former file record. */
-export function recordRunOrigin(
-  run: { runId?: string; run_dir: string },
-  env: NodeJS.ProcessEnv = process.env,
-  _now: () => Date = () => new Date(),
-): string | null {
+ *  Returns the origin recorded, `null` when none was. */
+export function recordRunOrigin(run: { readonly runId?: string }, env: NodeJS.ProcessEnv = process.env): string | null {
   const origin = env[RUN_ORIGIN_VARIABLE]?.trim();
   if (!origin) return null;
   if (!PLAIN_NAME.test(origin)) {

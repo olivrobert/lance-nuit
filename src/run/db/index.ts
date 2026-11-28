@@ -15,6 +15,7 @@ export {
   SIGNAL_BUSY_TIMEOUT_MS,
   withRunsDb,
 } from "./connection.js";
+export type { ProjectRemap } from "./project-remap.js";
 export { cachedProjectRoot, resolveProjectRoot } from "./project-root.js";
 export {
   type BundleRun,
@@ -26,7 +27,6 @@ export {
   judgeBundleRun,
   judgeBundleScan,
   MAX_RUNS_BUNDLE_BYTES,
-  type ProjectRemap,
   parseRunsBundle,
   type RunsBundle,
   RunsBundleError,
@@ -34,6 +34,17 @@ export {
   remapRunsBundle,
   serializeRunsBundle,
 } from "./runs-bundle.js";
+export {
+  backupRunsDb,
+  type LatestConflict,
+  type LockHolderAlive,
+  previewRunsPurge,
+  purgeRuns,
+  type RebindOutcome,
+  rebindProjectRoot,
+  type RunsPurge,
+  type RunsPurgeCriteria,
+} from "./runs-maintenance.js";
 export {
   ancestorRunLocks,
   appendRunEventRows,

@@ -13,6 +13,7 @@ import { renderHelp } from "./help.js";
 import { lintConfigCommand } from "./lint-config.js";
 import { lintPipelineCommand } from "./lint-pipeline.js";
 import { migrateRunsCommand } from "./migrate-runs.js";
+import { dbBackupCommand, dbRebindCommand } from "./runs-db.js";
 import { exportRunsCommand, importRunsCommand } from "./runs-exchange.js";
 import { runsListCommand } from "./runs-list.js";
 import { statsCommand } from "./stats.js";
@@ -34,21 +35,23 @@ export const helpCommand: RunnerCommand = {
   },
 };
 
+export const versionCommand: RunnerCommand = {
+  id: "version",
+  flag: "--version",
+  key: "version",
+  desc: "Display the installed lance-nuit version.",
+  run(): number {
+    // Both src/entry/commands and dist/entry/commands are three levels below the package.
+    const { version } = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));
+    process.stdout.write(`lance-nuit ${version}\n`);
+    return 0;
+  },
+};
+
 export const COMMANDS: RunnerCommand[] = [
   helpCommand,
   wrapperHelpCommand,
-  {
-    id: "version",
-    flag: "--version",
-    key: "version",
-    desc: "Display the installed lance-nuit version.",
-    run(): number {
-      // Both src/entry/commands and dist/entry/commands are three levels below the package.
-      const { version } = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));
-      process.stdout.write(`lance-nuit ${version}\n`);
-      return 0;
-    },
-  },
+  versionCommand,
   createPipelineCommand,
   lintPipelineCommand,
   lintConfigCommand,
@@ -65,6 +68,8 @@ export const COMMANDS: RunnerCommand[] = [
   exportRunsCommand,
   importRunsCommand,
   migrateRunsCommand,
+  dbBackupCommand,
+  dbRebindCommand,
   runsListCommand,
   uiCommand,
   worktreeCleanCommand,

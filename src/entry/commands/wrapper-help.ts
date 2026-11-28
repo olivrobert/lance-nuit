@@ -81,7 +81,7 @@ export const WRAPPER_COMMANDS: readonly WrapperCommand[] = [
     verb: "clean",
     flag: "--clean",
     usage: "clean",
-    desc: "Clean old logs (--logs-only --older-than 30d).",
+    desc: "Clean old logs (--logs-only --older-than 30d) or purge old finished runs (--db --older-than 90d).",
   },
   {
     verb: "worktree",
@@ -112,6 +112,11 @@ export const WRAPPER_COMMANDS: readonly WrapperCommand[] = [
     flag: "--migrate-runs",
     usage: "migrate-runs [--root <dir>]... [--dry-run]",
     desc: "Import the runs recorded in files before the runs database; the files are left in place.",
+  },
+  {
+    verb: "db",
+    usage: "db backup <file> | db rebind <old-root> <new-root>",
+    desc: "Copy the runs database hot, or move the runs of a project moved on disk to its new root.",
   },
   {
     verb: "runs",

@@ -666,11 +666,12 @@ lancenuit logs PROJ-28 --step tests
 lancenuit logs PROJ-28 --run <run-id>
 ```
 
-`lancenuit clean` requires `--logs-only`; it compresses/removes old per-attempt log
-files, preserves the runs database (snapshots, journal, history), and
-can retain failed, stopped and interrupted runs with `--keep-failed`. A snapshot
-without a verdict that no live process holds counts as interrupted, as it does on
-the dashboard.
+`lancenuit clean --logs-only` compresses/removes old per-attempt log files,
+preserves the runs database (snapshots, journal, history), and can retain
+failed, stopped and interrupted runs with `--keep-failed`. A snapshot without a
+verdict that no live process holds counts as interrupted, as it does on the
+dashboard. `lancenuit clean --db` purges the runs themselves: see
+[Operating the runs database](#operating-the-runs-database).
 
 ## Moving runs between machines
 
@@ -714,6 +715,69 @@ The import runs in one transaction and can be replayed:
 - a run flagged `latest` in the bundle becomes the `latest` of its project,
   work item and pipeline, unless the run holding that selection on the host was
   updated more recently. A run the bundle does not flag never takes it.
+
+## Operating the runs database
+
+The database gathers every project of the machine and outlives the work items,
+so three commands operate on it as a whole. None takes the project lock: each
+write is one `BEGIN IMMEDIATE` transaction, the lock a runner takes to claim a
+run, so it never interleaves with a runner resuming one.
+
+```bash
+lancenuit db backup ~/backups/runs-2026-11-28.sqlite
+lancenuit db rebind ~/www/shop ~/app/shop
+lancenuit clean --db --older-than 180d --keep-failed --with-logs --dry-run
+```
+
+`db backup <file>` writes a consistent copy with `VACUUM INTO`, while runners
+keep writing: the copy includes what the WAL holds, and is a standalone database
+any build of the same schema opens. The source is opened read-only. An existing
+file is never overwritten, and a machine without a database is an error rather
+than an empty copy. Try `db rebind` and `clean --db` on such a copy first, by
+pointing `LANCENUIT_DB` at it: a copy changes nothing on disk, as long as
+`clean --db` runs without `--with-logs` (the copy's rows point at the real log
+directories).
+
+`db rebind <old-root> <new-root>` follows a project moved on disk. Every run and
+scan stored under `<old-root>`, nested projects (submodules) included, moves by
+the same rule as `import-runs --remap-project`: project root, project name, log
+directory and snapshot `cwd`. The `latest` selections move with their runs. The
+new root must exist and be the root runners store the project under (the main
+clone, symlinks resolved); `<old-root>` is taken as typed, since the directory is
+usually gone. The rebind moves nothing when:
+
+- a live runner holds one of the runs: it would save it back under the old root;
+- the new root already selects a `latest` run of the same work item and
+  pipeline: the database keeps one per project, so the conflicting pairs are
+  listed for you to settle first.
+
+A second rebind finds nothing left under the old root and moves nothing. Runs
+started again from a directory still at the old path are stored under it, and
+re-importing a bundle exported before the move puts its runs back under the old
+root.
+
+`clean --db --older-than <age>` purges runs that ended before the cutoff, with
+their journal and lock, and the scans finished before the same instant. Their log
+directories (`<run id>/` under the work item) stay on disk, out of reach of
+`clean --logs-only`, unless `--with-logs` removes them too; only a directory named
+after its run is removed. A run is purged only with its whole
+lineage (parent and nested runs) and only when every run of it:
+
+- has a verdict (`PASS`, `FAIL`, `STOPPED`, `ABORTED`, `SUPERSEDED`): a `RUNNING`
+  or unknown snapshot is kept, even when no process holds it;
+- is held by no live process;
+- was updated before the cutoff, a date the database cannot read counting as
+  recent.
+
+`--keep-failed` also keeps failed, stopped and interrupted runs, which a person
+may still resume: purging the `latest` run of a pipeline makes the next
+invocation start fresh. `--project <root>` (repeatable) limits the purge to those
+projects, `--missing-projects` to the projects whose root no longer exists on
+disk. A scan still open is never purged. The projects that lose runs are listed;
+`--dry-run` reports the same counts from a read-only connection and writes
+nothing. A purge ends with `PRAGMA wal_checkpoint(TRUNCATE)`, which hands the
+freed WAL back to the disk; the database file keeps its size, its freed pages
+reused by later runs, while a `db backup` copy is compact.
 
 ## Importing the former run files
 

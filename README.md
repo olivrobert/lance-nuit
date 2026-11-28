@@ -205,6 +205,7 @@ resumes from its snapshot in the runs database (`~/.lance-nuit/runs.sqlite`), th
 passed is never written again. Add `--fresh` only when you want a brand-new run. Either way, a step that
 already succeeded is skipped while the inputs and outputs it declares are
 unchanged ([input freshness](guide/dsl.md#input-freshness)).
+`lancenuit db backup`, `db rebind` and `clean --db` back up, follow a moved project in, and purge that database ([operating it](guide/persistence.md#operating-the-runs-database)).
 
 ### Templates
 

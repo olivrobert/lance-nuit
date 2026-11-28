@@ -5,13 +5,17 @@ import type { RunnerArgs } from "../cli-options.js";
 import { log } from "../../shared/runtime/logging.js";
 import { inspectTicket, logsForTicket } from "./diagnostics-readers.js";
 import { cleanLogs } from "./log-cleaner.js";
+import { runDbClean } from "./runs-db.js";
 import type { RunnerCommand } from "./runner-command.js";
 import { isValidTicket } from "./shared.js";
 
 /** Options each diagnostic command reads, out of the 35 `RunnerArgs` carries. */
 type InspectArgs = Pick<RunnerArgs, "ticket" | "runId" | "pipelinePath">;
 type LogsArgs = Pick<RunnerArgs, "ticket" | "runId" | "step">;
-type CleanArgs = Pick<RunnerArgs, "ticket" | "logsOnly" | "olderThan" | "keepFailed">;
+type CleanArgs = Pick<
+  RunnerArgs,
+  "ticket" | "logsOnly" | "olderThan" | "keepFailed" | "db" | "projects" | "missingProjects" | "withLogs" | "dryRun"
+>;
 
 /** No provider registry: diagnostics read run files only, and must still work
  *  when the run they explain failed on a manifest that cannot load. */
@@ -57,10 +61,11 @@ export const cleanCommand: RunnerCommand = {
   id: "clean",
   flag: "--clean",
   key: "clean",
-  desc: "Remove old step logs without touching snapshots or pipeline-history.",
+  desc: "Remove the step logs of old runs (--logs-only), or purge old finished runs from the runs database (--db).",
   run(args: CleanArgs): number {
+    if (args.db) return runDbClean(args);
     if (!args.logsOnly) {
-      log("--clean requires --logs-only: snapshots and pipeline-history are preserved.");
+      log("--clean requires --logs-only (step logs) or --db (runs database).");
       return 1;
     }
     if (args.ticket && !isValidTicket(args.ticket)) {
@@ -69,7 +74,7 @@ export const cleanCommand: RunnerCommand = {
     }
     const context = contextFor(args.ticket);
     const result = cleanLogs(context, args.ticket, args.olderThan, args.keepFailed);
-    log(`Cleaned ${result.files} log file(s) in ${result.runs} run(s). pipeline-history unchanged.`);
+    log(`Cleaned ${result.files} log file(s) in ${result.runs} run(s). Run records unchanged.`);
     return 0;
   },
 };

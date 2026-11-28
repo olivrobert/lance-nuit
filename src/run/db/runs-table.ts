@@ -270,6 +270,72 @@ export function insertNewRun(
   }).immediate();
 }
 
+/** Where a row lives on disk, as `db rebind` moves it. */
+export interface RunRowPlacement {
+  readonly projectRoot: string;
+  readonly projectName: string;
+  readonly logDir: string | null;
+  readonly stateJson: string;
+}
+
+/** Move a row to another project root, keeping its `latest` selection: unlike
+ *  `upsertRun`, the caller has checked that the new root selects nothing in its place. */
+export function relocateRun(db: Database, runId: string, placement: RunRowPlacement): boolean {
+  return (
+    db
+      .query("UPDATE runs SET project_root = ?, project_name = ?, log_dir = ?, state_json = ? WHERE run_id = ?")
+      .run(placement.projectRoot, placement.projectName, placement.logDir, placement.stateJson, runId).changes > 0
+  );
+}
+
+/** What a purge judges a run by, without its snapshot. */
+export interface RunLineageRow {
+  readonly runId: string;
+  readonly parentRunId: string | null;
+  readonly projectRoot: string;
+  readonly status: string;
+  readonly updatedAt: string;
+  readonly logDir: string | null;
+}
+
+export function listRunLineageRows(db: Database): RunLineageRow[] {
+  return db
+    .query<
+      {
+        run_id: string;
+        parent_run_id: string | null;
+        project_root: string;
+        status: string;
+        updated_at: string;
+        log_dir: string | null;
+      },
+      []
+    >(
+      `SELECT run_id, NULLIF(parent_run_id, '') AS parent_run_id, project_root, status, updated_at, log_dir
+       FROM runs`,
+    )
+    .all()
+    .map((raw) => ({
+      runId: raw.run_id,
+      parentRunId: raw.parent_run_id,
+      projectRoot: raw.project_root,
+      status: raw.status,
+      updatedAt: raw.updated_at,
+      logDir: raw.log_dir,
+    }));
+}
+
+export function listRunLocks(db: Database): RunLockRow[] {
+  return db
+    .query<RawLockRow, []>("SELECT run_id, pid, pid_start, nonce, acquired_at FROM run_locks")
+    .all()
+    .map(toLockRow);
+}
+
+export function countRunEvents(db: Database, runId: string): number {
+  return db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM run_events WHERE run_id = ?").get(runId)?.n ?? 0;
+}
+
 /** Remove the run with its journal and lock; `false` when there was none. */
 export function deleteRun(db: Database, runId: string): boolean {
   return db.query("DELETE FROM runs WHERE run_id = ?").run(runId).changes > 0;

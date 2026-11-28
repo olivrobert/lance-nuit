@@ -53,6 +53,29 @@ export function resolveRunsDbPath(options: { path?: string; env?: NodeJS.Process
   return kitDir ? join(kitDir, RUNS_DB_FILENAME) : null;
 }
 
+const WAL_RETRY_PAUSE_MS = 10;
+
+function isBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code.startsWith("SQLITE_BUSY");
+}
+
+/** SQLite answers the journal mode switch `SQLITE_BUSY` at once, without its busy
+ *  handler, while another connection opens the same file: it is retried here
+ *  within the same timeout. */
+function enableWal(db: Database, busyTimeoutMs: number): void {
+  const deadline = Date.now() + busyTimeoutMs;
+  for (;;) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (error) {
+      if (!isBusy(error) || Date.now() >= deadline) throw error;
+      Bun.sleepSync(WAL_RETRY_PAUSE_MS);
+    }
+  }
+}
+
 /**
  * Open a configured SQLite connection to the runs database.
  *
@@ -85,7 +108,7 @@ export function openRunsDb(options: OpenRunsDbOptions = {}): Database {
     db.exec("PRAGMA foreign_keys = ON");
 
     if (!readonly && !isMemory) {
-      db.exec("PRAGMA journal_mode = WAL");
+      enableWal(db, busyTimeoutMs);
       db.exec("PRAGMA synchronous = NORMAL");
     }
 

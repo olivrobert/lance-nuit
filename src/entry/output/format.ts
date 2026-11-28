@@ -10,11 +10,6 @@ export function formatDuration(durationMs?: number): string | undefined {
   return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
 }
 
-/** Stream durations are always finite event values and clamp negative drift. */
-export function formatCompactDuration(durationMs: number): string {
-  return formatDuration(Math.max(0, durationMs)) ?? "0s";
-}
-
 export function formatContextShare(pct: number): string {
   return `ctx ${Math.round(pct * 100)}%`;
 }
