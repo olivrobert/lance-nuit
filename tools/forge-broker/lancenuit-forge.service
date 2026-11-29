@@ -1,0 +1,12 @@
+[Unit]
+Description=lance-nuit forge broker (merge requests for runs that hold no forge token)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %h/.local/libexec/lancenuit-forge/forge-broker.py --config %h/.config/lancenuit-forge/config.json
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

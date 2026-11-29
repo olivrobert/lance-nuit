@@ -1,0 +1,6 @@
+{
+  "forges": [
+    { "host": "gitlab.example.com", "kind": "gitlab", "projects": ["my-group/*"] },
+    { "host": "github.com", "kind": "github", "projects": ["my-org/my-repo"] }
+  ]
+}
