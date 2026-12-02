@@ -104,6 +104,31 @@ test("startCommand fails AND services are not ready: exit code is reported", asy
   expect(outcome.reason).toContain("returned 2");
 });
 
+test("startCommand fails transiently: it is re-run and the stack comes up", async () => {
+  let clock = 0;
+  let starts = 0;
+  const outcome = await ensureStackReady("/repo", PREFLIGHT, {
+    probe: async () => (starts >= 2 ? UP : DOWN),
+    start: async () => {
+      starts++;
+      return { status: starts === 1 ? 1 : 0, timedOut: false };
+    },
+    now: () => clock,
+    wait: async (ms) => {
+      clock += ms;
+    },
+  });
+  expect(outcome).toEqual({ ok: true });
+  expect(starts).toBe(2);
+});
+
+test("startCommand keeps failing: it is re-run until the deadline and the code is reported", async () => {
+  const { calls, deps: d } = deps([DOWN], { status: 2, timedOut: false });
+  const outcome = await ensureStackReady("/repo", PREFLIGHT, d);
+  expect(calls.start).toBeGreaterThan(1);
+  expect(outcome.reason).toContain("returned 2");
+});
+
 function state(config: Partial<PipelineConfig>): BootState {
   return {
     args: {} as RunnerArgs,
