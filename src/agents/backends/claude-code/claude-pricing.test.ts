@@ -91,3 +91,30 @@ test("contextWindow: unknown/absent = default 200K", () => {
   expect(contextWindow(undefined)).toBe(DEFAULT_CONTEXT_WINDOW);
   expect(contextWindow("gpt-4")).toBe(200_000);
 });
+
+test("contextWindow: a positive integer CLAUDE_CODE_AUTO_COMPACT_WINDOW wins over the model rule", () => {
+  expect(contextWindow("claude-opus-5-5", { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000" })).toBe(400_000);
+  expect(contextWindow("claude-opus-4-8[1m]", { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "300000" })).toBe(300_000);
+  expect(contextWindow(undefined, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: " 400000 " })).toBe(400_000);
+});
+
+test("contextWindow: an absent, empty or invalid CLAUDE_CODE_AUTO_COMPACT_WINDOW keeps the model rule", () => {
+  for (const value of [undefined, "", "  ", "0", "-400000", "400k", "1.5", "abc"]) {
+    const env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: value };
+    expect(contextWindow("claude-opus-5-5", env)).toBe(200_000);
+    expect(contextWindow("claude-opus-4-8[1m]", env)).toBe(1_000_000);
+  }
+});
+
+test("contextWindow reads CLAUDE_CODE_AUTO_COMPACT_WINDOW from process.env by default", () => {
+  const previous = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+  try {
+    process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "400000";
+    expect(contextWindow("claude-opus-5-5")).toBe(400_000);
+    delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    expect(contextWindow("claude-opus-5-5")).toBe(200_000);
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    else process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = previous;
+  }
+});

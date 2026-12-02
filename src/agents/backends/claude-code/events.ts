@@ -29,8 +29,15 @@ export interface ClaudeParsedEvents {
 export const SYNTHETIC_MODEL = "<synthetic>";
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000;
-/** Only the full session identifier carries the `[1m]` suffix that lifts the window. */
-export function contextWindow(model?: string): number {
+/**
+ * The reported occupancy measures how close the session is to compaction, so a
+ * compaction window set for the `claude` process — which inherits this
+ * environment — wins. Otherwise only the full session identifier carries the
+ * `[1m]` suffix that lifts the window.
+ */
+export function contextWindow(model?: string, env: Readonly<Record<string, string | undefined>> = process.env): number {
+  const autoCompact = env.CLAUDE_CODE_AUTO_COMPACT_WINDOW?.trim();
+  if (autoCompact && /^\d+$/.test(autoCompact) && Number(autoCompact) > 0) return Number(autoCompact);
   return model?.toLowerCase().includes("1m") ? 1_000_000 : DEFAULT_CONTEXT_WINDOW;
 }
 
