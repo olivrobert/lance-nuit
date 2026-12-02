@@ -1,6 +1,8 @@
 import { artifactScopeFor } from "../runners.js";
 import { resolveTemplateAsync } from "../../shared/language/context.js";
-import { bindSession } from "../../run/index.js";
+import { bindSession, type RunStepView } from "../../run/index.js";
+import { errorMessage } from "../../shared/lib/errors.js";
+import { restampOutputs, stampKey } from "../../work-items/index.js";
 import { buildFixContext, type FixRun, selectResumedSession } from "./fix-loop-runtime.js";
 import { type FixResult, runFixAttempt } from "./step-attempt.js";
 import { headCommit, snapshotTree, type TreeSnapshot, treeChanges } from "./tree-snapshot.js";
@@ -11,8 +13,8 @@ export interface FixPassResult {
 }
 
 /** One repair pass: prompt, session, repair agent, and persistence of the session
- * forked by `--resume`. The errors it repairs are extracted by the caller, which
- * owns the output they describe. */
+ * forked by `--resume` and of the outputs it rewrote. The errors it repairs are
+ * extracted by the caller, which owns the output they describe. */
 export async function performFixAttempt(
   fx: FixRun,
   input: {
@@ -67,9 +69,26 @@ export async function performFixAttempt(
     const target = run.steps.find((candidate) => candidate.def.id === resumeSession);
     const resumed = fix.session ?? resumedSession;
     if (target && resumed) bindSession(run, target, resumed);
+    if (target && fix.ok) await restampResumed(fx, target);
   }
 
   return { fix };
+}
+
+/** The resumed step would otherwise find its outputs moved on the next admission,
+ *  run again in a fresh session, and overwrite the repair. */
+async function restampResumed(fx: FixRun, target: RunStepView): Promise<void> {
+  const { baseCtx } = fx;
+  if (!baseCtx.paths.workItemDir) return;
+  try {
+    await restampOutputs(baseCtx, target.def, stampKey(target.id, baseCtx.lot));
+  } catch (error) {
+    fx.output.emit({
+      type: "runner.message",
+      level: "warn",
+      message: `${target.def.name} — not restamped after the resumed fix, it will run again: ${errorMessage(error)}`,
+    });
+  }
 }
 
 /** The working tree and head a repair may change. */

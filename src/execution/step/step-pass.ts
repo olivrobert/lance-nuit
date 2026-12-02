@@ -6,7 +6,9 @@
 //
 // A pass owns two things nobody else writes: the `done` of the step it ran, and its
 // stamp in the freshness lock — cleared before the first spawn, written once that
-// `done` is saved, never written for a pass that did not settle `done`.
+// `done` is saved, never written for a pass that did not settle `done`. One
+// exception: a repair resuming the session of a stamped step moves the output
+// hashes of that stamp (see `performFixAttempt`).
 
 import { basename, join } from "node:path";
 import { backendSpecForStep } from "../../contracts/backends.js";

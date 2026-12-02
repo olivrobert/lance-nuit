@@ -200,6 +200,25 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   return set.size === new Set(b).size && b.every((key) => set.has(key));
 }
 
+/** Whether the inputs read now are those a stamp recorded. */
+function inputsHold(
+  stamp: StepStamp,
+  declared: readonly StepInput[],
+  inputs: Record<string, Fingerprint>,
+  artifactsOnly?: true,
+): boolean {
+  const recordedInputs = Object.keys(stamp.inputs).filter(
+    (name) => !(artifactsOnly && name.startsWith(SOURCE_KEY_PREFIX)),
+  );
+  if (!sameKeys(recordedInputs, Object.keys(inputs))) return false;
+  for (const input of declared.filter(isSource)) {
+    const name = inputKey(input);
+    if (inputs[name] === null || stamp.inputs[name] === null) return false;
+  }
+  // A source enters as an artifact does: its nulls were settled above.
+  return declared.every((input) => inputs[inputKey(input)] === stamp.inputs[inputKey(input)]);
+}
+
 /** Whether a step's stamp still vouches for its outputs, against its inputs read
  *  now. With `artifactsOnly`, sources are neither read nor compared. */
 export async function stepFreshness(
@@ -215,11 +234,8 @@ export async function stepFreshness(
   const stamp = lock.steps[key];
   if (!stamp) return answer("none");
 
-  const recordedInputs = Object.keys(stamp.inputs).filter(
-    (name) => !(opts.artifactsOnly && name.startsWith(SOURCE_KEY_PREFIX)),
-  );
   const outputs = step.outputs ?? [];
-  if (!sameKeys(recordedInputs, Object.keys(inputs))) return answer("stale");
+  if (!inputsHold(stamp, declared, inputs, opts.artifactsOnly)) return answer("stale");
   if (
     !sameKeys(
       Object.keys(stamp.outputs),
@@ -227,15 +243,6 @@ export async function stepFreshness(
     )
   ) {
     return answer("stale");
-  }
-  for (const input of declared.filter(isSource)) {
-    const name = inputKey(input);
-    if (inputs[name] === null || stamp.inputs[name] === null) return answer("stale");
-  }
-  // A source enters as an artifact does: its nulls were settled above.
-  for (const input of declared) {
-    const name = inputKey(input);
-    if (inputs[name] !== stamp.inputs[name]) return answer("stale");
   }
   for (const output of outputs) {
     const raw = await ctx.artifacts.readText(ref(ctx, output.name));
@@ -273,6 +280,40 @@ export function clearStamp(ctx: PipelineContext, key: string): void {
     delete lock.steps[key];
     return true;
   });
+}
+
+/** A repair that resumed the session of the step producing these outputs, and
+ *  succeeded, is a pass of that step for its outputs: their hashes move in its
+ *  stamp, its inputs stay. Nothing moves without a stamp, once an input moved
+ *  since it, or when an output is gone or refused by its parser: the step stays
+ *  stale. Returns whether the stamp moved. */
+export async function restampOutputs(ctx: PipelineContext, step: StepIo, key: string): Promise<boolean> {
+  const outputs = step.outputs ?? [];
+  const stamp = readLock(workItemDirOf(ctx)).steps[key];
+  if (!stamp || outputs.length === 0) return false;
+  const declared = step.sources ?? [];
+  if (!inputsHold(stamp, declared, (await readInputs(ctx, declared)).fingerprints)) return false;
+  const hashes: Record<string, string> = {};
+  for (const output of outputs) {
+    const raw = await ctx.artifacts.readText(ref(ctx, output.name));
+    if (raw === undefined) return false;
+    try {
+      output.validate(raw);
+    } catch {
+      return false;
+    }
+    hashes[artifactKey(output.name)] = sha256Text(raw);
+  }
+  let moved = false;
+  updateLock(ctx, (lock) => {
+    const current = lock.steps[key];
+    // Read before the awaits above: another writer may have replaced it since.
+    if (JSON.stringify(current) !== JSON.stringify(stamp)) return false;
+    current!.outputs = hashes;
+    moved = true;
+    return true;
+  });
+  return moved;
 }
 
 /** Record what a pass settled `done` vouches for, and move the recorded sources of

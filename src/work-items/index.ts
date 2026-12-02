@@ -21,6 +21,7 @@ export {
   readLock,
   readSource,
   recordApproval,
+  restampOutputs,
   recordRejection,
   rejectionStatus,
   sourceKey,

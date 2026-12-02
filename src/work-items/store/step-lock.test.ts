@@ -8,7 +8,16 @@ import { buildPipelineContext } from "../../definition/pipeline/context.js";
 import type { ArtifactRef, WorkItemArtifactStore } from "../../shared/language/artifact-ports.js";
 import type { PipelineContext } from "../../shared/language/context.js";
 import { sha256Text } from "./hash.js";
-import { clearStamp, commitPass, readInputs, readLock, type StepStamp, stampKey, stepFreshness } from "./step-lock.js";
+import {
+  clearStamp,
+  commitPass,
+  readInputs,
+  readLock,
+  restampOutputs,
+  type StepStamp,
+  stampKey,
+  stepFreshness,
+} from "./step-lock.js";
 
 const MODULE = resolve(import.meta.dir, "step-lock.ts");
 
@@ -123,6 +132,48 @@ test("freshness 6 (L7): otherwise fresh; artifactsOnly neither reads nor compare
 });
 
 // ── Writes ───────────────────────────────────────────────────────────────────
+
+// ── restampOutputs: a resumed repair rewrote the outputs ─────────────────────
+
+test("restampOutputs moves the output hashes of a stamp whose inputs hold, and nothing else", async () => {
+  const { values, ctx } = lockContext({ "ticket.md": "t", "plan.md": "p1" });
+  await stampNow(ctx, step);
+  const before = readLock(ctx.paths.workItemDir!).steps.plan!;
+  values.set("plan.md", "p2");
+
+  expect(await restampOutputs(ctx, step, "plan")).toBe(true);
+
+  expect(readLock(ctx.paths.workItemDir!).steps.plan).toEqual({
+    ...before,
+    outputs: { "artifacts/plan.md": sha256Text("p2") },
+  });
+  expect((await stepFreshness(ctx, step, "plan")).value).toBe("fresh");
+});
+
+test("restampOutputs leaves the lock alone without a stamp, once an input moved, or for an output gone or refused", async () => {
+  const heading = (raw: string): string => {
+    if (!raw.startsWith("#")) throw new Error("plan.md: expected a heading");
+    return raw;
+  };
+  const headed = { ...step, outputs: [textArtifact("plan.md", heading)] };
+  const changes: Array<(values: Map<string, string>) => unknown> = [
+    (values) => values.set("ticket.md", "t2"),
+    (values) => values.delete("plan.md"),
+    (values) => values.set("plan.md", "no heading"),
+  ];
+  for (const change of changes) {
+    const { values, ctx } = lockContext({ "ticket.md": "t", "plan.md": "# p1" });
+    await stampNow(ctx, step);
+    const before = readLock(ctx.paths.workItemDir!);
+    change(values);
+    expect(await restampOutputs(ctx, headed, "plan")).toBe(false);
+    expect(readLock(ctx.paths.workItemDir!)).toEqual(before);
+  }
+
+  const { ctx } = lockContext({ "ticket.md": "t", "plan.md": "# p1" });
+  expect(await restampOutputs(ctx, headed, "plan")).toBe(false);
+  expect(readLock(ctx.paths.workItemDir!).steps).toEqual({});
+});
 
 test("an absent lock reads empty; an unreadable one fails closed and names its path (L14)", () => {
   const { ctx } = lockContext();

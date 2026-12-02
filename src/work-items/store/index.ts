@@ -15,6 +15,7 @@ export {
   readInputs,
   readLock,
   readSource,
+  restampOutputs,
   sourceKey,
   stampKey,
   type StepStamp,
