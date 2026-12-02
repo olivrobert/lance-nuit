@@ -240,11 +240,12 @@ function nextAction(kind: RunReportKind, run: RunView): string | undefined {
  * Only the `cost` kind has one. `--budget <usd>` is already spelled out by the
  * budget block of the admission gate, and no other kind is lifted by a flag.
  */
-function recoveryCommand(kind: RunReportKind, run: RunView): string | undefined {
+function recoveryCommand(kind: RunReportKind, run: RunView, baseBranch?: string): string | undefined {
   if (kind !== "cost") return undefined;
   if (!run.ticket) return "rerun with --allow-unmetered";
   const worktree = run.worktree === true ? " --worktree" : "";
-  return `lancenuit run ${run.ticket} --pipeline ${run.pipeline} --allow-unmetered${worktree}`;
+  const base = baseBranch ? ` -b ${baseBranch}` : "";
+  return `lancenuit run ${run.ticket} --pipeline ${run.pipeline} --allow-unmetered${worktree}${base}`;
 }
 
 function statusCounts(steps: readonly RunStepView[]): Record<StepStatus, number> {
@@ -297,7 +298,7 @@ function resumptions(
 export function buildRunReport(
   run: RunView,
   outcome: RunReportOutcome,
-  options: { statsPath?: string | null; registry?: AgentBackendRegistry } = {},
+  options: { statsPath?: string | null; registry?: AgentBackendRegistry; baseBranch?: string } = {},
 ): RunReport {
   const registry = options.registry;
   const failed =
@@ -323,7 +324,9 @@ export function buildRunReport(
     ticket: run.ticket,
     headline: headline(kind, failed?.def.name),
     action: nextAction(kind, run),
-    ...(recoveryCommand(kind, run) ? { recovery: recoveryCommand(kind, run) } : {}),
+    ...(recoveryCommand(kind, run, options.baseBranch)
+      ? { recovery: recoveryCommand(kind, run, options.baseBranch) }
+      : {}),
     issue: run.outcome?.reason ?? run.stopped_reason,
     failedStep: failed?.def.name,
     steps: run.steps.map((step) => ({

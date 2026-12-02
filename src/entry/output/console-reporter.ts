@@ -277,7 +277,7 @@ export class ConsoleRunReporter implements RunReporter {
 export function consoleReport(
   run: RunView,
   outcome: RunReportOutcome,
-  options: { statsPath?: string | null; registry?: AgentBackendRegistry } = {},
+  options: { statsPath?: string | null; registry?: AgentBackendRegistry; baseBranch?: string } = {},
 ): void {
   new ConsoleRunReporter().report(buildRunReport(run, outcome, options));
 }
