@@ -230,6 +230,34 @@ test("stop message: a run in its worktree is lifted by a command that keeps it t
   );
 });
 
+test("stop message: an explicit base branch survives the resume command", async () => {
+  const steps = build({ approval: { subject: "sujet" } });
+  const { ctx } = fixture({ blocked: true });
+
+  const gate = await admit(stepOf(steps, "demo-gate"), deriveContext(ctx, { worktree: true, baseBranch: "develop" }));
+  expect(gate.action === "pass" ? "" : gate.reason).toBe(
+    'escalated: blocking verdict — lift with "lancenuit run PROJ-1 --pipeline test --approve sujet --worktree -b develop"',
+  );
+});
+
+test("note: an explicit base branch survives the approve command", async () => {
+  const gateway = createFakeWorkItemGateway({ items: [{ ref: TICKET, queues: ["featureTodo"], state: "todo" }] });
+  const { ctx: base } = fixture({ blocked: true });
+  const ctx = buildPipelineContext({
+    cwd: base.cwd,
+    ticket: TICKET,
+    baseBranch: "develop",
+    artifacts: base.artifacts,
+    workItem: gateway,
+  });
+
+  await stepOf(build({ approval: { subject: "sujet" } }), "escalate-demo").action!(ctx);
+
+  expect(gateway.bodiesOf(TICKET)[0]!).toContain(
+    "Approve : lancenuit run PROJ-1 --pipeline test --approve sujet -b develop",
+  );
+});
+
 test("the gate describes its stop: subject, expected recovery, undecorated reason", async () => {
   const steps = build({ approval: { subject: "sujet" } });
   const { ctx } = fixture({ blocked: true });

@@ -145,10 +145,18 @@ export interface HumanReviewOptions<T> {
 /** Unlock command for the human to type. Derived from the subject actually declared
  *  by the gate, so no escalation template writes it and survives a rename wrongly.
  *  It resumes the run, so it repeats `--worktree`: a resume without it would move a
- *  worktree run into the checkout it is typed from. */
-function approveCommand(subject: string, ticket: string | undefined, pipelineName: string, worktree: boolean): string {
+ *  worktree run into the checkout it is typed from, and an explicit base branch,
+ *  which the run does not remember. */
+function approveCommand(
+  subject: string,
+  ticket: string | undefined,
+  pipelineName: string,
+  worktree: boolean,
+  baseBranch: string | undefined,
+): string {
   const location = worktree ? " --worktree" : "";
-  return `lancenuit run ${ticket ?? "<ticket>"} --pipeline ${pipelineName} --approve ${subject}${location}`;
+  const base = baseBranch ? ` -b ${baseBranch}` : "";
+  return `lancenuit run ${ticket ?? "<ticket>"} --pipeline ${pipelineName} --approve ${subject}${location}${base}`;
 }
 
 /** Rejection command for the human to type; the reason placeholder is theirs to write. */
@@ -171,12 +179,14 @@ function withReviewFields(
   ticket: string | undefined,
   pipelineName: string,
   worktree: boolean,
+  baseBranch: string | undefined,
   reworkable: boolean,
 ): WorkItemNote {
   const at = note.fields.findIndex((existing) => existing.label === "State");
   const fields = [...note.fields];
   fields.splice(at < 0 ? fields.length : at, 0, { label: "Type", value: KIND_LABEL[kind] });
-  if (subject) fields.push({ label: "Approve", value: approveCommand(subject, ticket, pipelineName, worktree) });
+  if (subject)
+    fields.push({ label: "Approve", value: approveCommand(subject, ticket, pipelineName, worktree, baseBranch) });
   if (subject && reworkable) fields.push({ label: "Reject", value: rejectCommand(subject, ticket, pipelineName) });
   return { ...note, fields };
 }
@@ -256,7 +266,7 @@ class ReviewRules<T> {
   liftHint(subject: string | undefined, ctx: PipelineContext, pipelineName: string | undefined): string {
     if (!subject) return "";
     const name = this.pipelineName(pipelineName);
-    const command = approveCommand(subject, ctx.ticket, name, ctx.worktree === true);
+    const command = approveCommand(subject, ctx.ticket, name, ctx.worktree === true, ctx.baseBranch);
     const rejection = this.reworkable ? ` or reject with "${rejectCommand(subject, ctx.ticket, name)}"` : "";
     return ` — lift with "${command}"${rejection}`;
   }
@@ -440,6 +450,7 @@ function escalationSteps<T>(opts: HumanReviewOptions<T>, rules: ReviewRules<T>):
           ctx.ticket,
           rules.pipelineName(assembly?.pipelineName),
           ctx.worktree === true,
+          ctx.baseBranch,
           rules.reworkable,
         ),
     ),

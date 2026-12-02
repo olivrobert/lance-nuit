@@ -246,7 +246,11 @@ export function reportRun(
 ): number {
   finalizeRun(run, outcome);
   const statsPath = emitRunStats(run, { context });
-  consoleReport(run, outcome, { statsPath, registry: agentBackendRegistryOf(context) });
+  consoleReport(run, outcome, {
+    statsPath,
+    registry: agentBackendRegistryOf(context),
+    baseBranch: context.baseBranch,
+  });
   const { exit } = runEnding({
     ...outcome,
     // A signal this process received counts even when no run recorded it yet.

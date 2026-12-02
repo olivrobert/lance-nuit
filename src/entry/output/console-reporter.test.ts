@@ -195,6 +195,17 @@ test("an unpriced attempt turns the budget line into a warning", () => {
   expect(renderConsoleReport(report)).toContain("spend is under-counted");
 });
 
+test("the unmetered-cost recovery command keeps an explicit base branch", () => {
+  const costStop = { ...outcome, failed: true, costUnaccountedStop: true };
+
+  expect(buildRunReport(sampleRun(), costStop, { baseBranch: "develop" }).recovery).toBe(
+    "lancenuit run PROJ-311 --pipeline default --allow-unmetered -b develop",
+  );
+  expect(buildRunReport(sampleRun(), costStop).recovery).toBe(
+    "lancenuit run PROJ-311 --pipeline default --allow-unmetered",
+  );
+});
+
 /** A run killed by a signal: the step it was on ends `aborted`, no step is
  *  `failed`, and `run.outcome.phase` is what points the report at it. */
 function abortedRun(): Run {
