@@ -321,7 +321,7 @@ test("a composed child records the worktree its parent runs in", async () => {
     const { run: parent } = await loadOrCreateRun({
       pipelinePath: parentPath,
       ticket: "W-1",
-      runDir: join(root, "parent-run"),
+      runDir: join(root, `parent-run-${basename(root)}`),
       fresh: true,
       context: ctx,
       worktree: true,

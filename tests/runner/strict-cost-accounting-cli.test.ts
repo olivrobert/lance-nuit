@@ -159,7 +159,7 @@ function scratchProject(pipelines: Record<string, string>): string {
   mkdirSync(join(cwd, ".lance-nuit", "pipelines"), { recursive: true });
   writeFileSync(
     join(cwd, ".gitignore"),
-    ".counter\n.spawns\n.lance-nuit/run/\n.lance-nuit/work-items/\n.lance-nuit/pipeline-history/\n",
+    ".counter\n.spawns\nshared-kit/\n.lance-nuit/run/\n.lance-nuit/work-items/\n.lance-nuit/pipeline-history/\n",
   );
   writeFileSync(join(cwd, ".counter"), "0\n");
   // Kept at the project root rather than inside `.lance-nuit/`: the fixture

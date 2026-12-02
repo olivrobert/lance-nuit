@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,8 +10,10 @@ import { seedRuns } from "./test-harness.js";
 
 function gitRepo(branch: string): string {
   const dir = mkdtempSync(join(tmpdir(), "runstats-git-"));
-  execSync(`git init -q -b ${branch}`, { cwd: dir });
-  execSync("git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init", { cwd: dir });
+  execFileSync("git", ["init", "-q", "-b", branch], { cwd: dir });
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], {
+    cwd: dir,
+  });
   return dir;
 }
 
@@ -33,7 +35,7 @@ test("emitRunStats: stamps the branch and commit on the run's row and names the 
   const env = isolatedDb();
   const repo = gitRepo("feat/stats");
   seedRuns([{ runId: "r-1", project: repo }], env);
-  const head = execSync("git rev-parse --short HEAD", { cwd: repo }).toString().trim();
+  const head = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: repo }).toString().trim();
 
   const written = emitRunStats({ runId: "r-1", run_dir: "/unused" }, { projRoot: repo, env });
 

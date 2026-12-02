@@ -2,7 +2,7 @@
 // operation writes — fields, parent snapshot, journal event — and what a settled
 // reference refuses.
 
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,10 @@ import type { Run, RunStep } from "./run.js";
 import { writable } from "./run.js";
 import { readRunEvents } from "./run-journal.js";
 import { makeRunStep } from "./run-step.js";
+
+afterEach(() => {
+  forgetRun("parent-run");
+});
 
 function makeParent(): { parent: Run; step: RunStep; state: PersistedPipelineOrchestrationState } {
   forgetRun("parent-run");

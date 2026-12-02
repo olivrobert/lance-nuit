@@ -34,7 +34,7 @@ function scratchProject() {
   mkdirSync(join(cwd, ".lance-nuit", "pipelines"), { recursive: true });
   writeFileSync(
     join(cwd, ".gitignore"),
-    "trace.log\nok\n.lance-nuit/run/\n.lance-nuit/work-items/\n.lance-nuit/pipeline-history/\n",
+    "trace.log\nok\nshared-kit/\n.lance-nuit/run/\n.lance-nuit/work-items/\n.lance-nuit/pipeline-history/\n",
   );
   writeFileSync(
     join(cwd, ".lance-nuit", "pipelines", "absorbed.ts"),

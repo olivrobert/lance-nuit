@@ -24,6 +24,21 @@ paths = [
   '''^src/work-items/providers/adapters/jira/diagnostics\.test\.ts$''',
 ]
 
+[[allowlists]]
+# Disposition: synthetic fixture, never a live credential; reviewed 2026-12-02.
+# The forge-broker tests assert that the broker sends the keyring token in the
+# Authorization header and never leaks it in logs or error bodies. The value is
+# an invented `glpat-` sentinel string.
+# Owner: Lance-nuit maintainers. Re-review by 2027-12-02 or when the forge
+# broker tests move.
+description = "Forge broker test fixture (synthetic GitLab token sentinel)"
+paths = [
+  '''^tools/forge-broker/test_forge_broker\.py$''',
+]
+regexes = [
+  '''glpat-SECRET-never-in-logs''',
+]
+
 # --------------------------------------------------------------------------
 # Custom rules. The default ruleset has no pattern for the credentials this
 # runner actually handles: agent-backend API keys and Atlassian tokens.
