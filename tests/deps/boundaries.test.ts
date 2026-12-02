@@ -17,7 +17,7 @@
 // claims, such as `definition/validation/` and `definition/pipeline/`: otherwise an
 // entry-only or a direction rule would fire on top of the guarantee under test.
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -35,6 +35,10 @@ const { MODULES, moduleEntries } = createRequire(import.meta.url)(join(REPO_ROOT
   MODULES: { name: string; path: string; entry: string; otherEntries?: string[] }[];
   moduleEntries: (module: { entry: string; otherEntries?: string[] }) => string[];
 };
+
+// Concurrent tests share MAX_CONCURRENT subprocess slots, so queued tests
+// can wait past Bun's 5s default on slower CI runners.
+setDefaultTimeout(30_000);
 
 const MAX_CONCURRENT = 4;
 let activeProcesses = 0;
