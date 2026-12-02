@@ -533,7 +533,11 @@ The rules:
   Otherwise it runs. A skipped step that was `done` stays `done`; any other
   status becomes `skipped`. Adding or removing an input or an output therefore
   replays the step once, and an output edited by hand makes its producer run
-  again and rewrite it.
+  again and rewrite it. A repair that resumes the producer's session
+  (`onFail: { resumeSession }`) and succeeds counts as a pass of the producer
+  for its outputs: when the producer has a stamp and its inputs have not moved,
+  the output hashes in that stamp are updated, provided every output still
+  exists and passes its parser; otherwise the producer runs again.
 - **`onStale: "stop"`.** A step whose stamp exists but no longer matches stops
   the run instead of running: `STOPPED`, stop kind `needs-decision`, detail
   `inputs of <step> changed since it succeeded: --start-at <step> to run it
