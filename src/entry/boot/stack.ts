@@ -22,6 +22,9 @@ import type { BootState, BootStep } from "./boot-state.js";
 /** Delay between readiness probes. */
 const POLL_INTERVAL_MS = 3_000;
 
+/** Minimum delay before re-running a start command that failed while services are still not ready. */
+const RESTART_INTERVAL_MS = 15_000;
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -68,20 +71,27 @@ export async function ensureStackReady(
   if (startTimeout === 0) {
     return { ok: false, reason: `Docker stack is not ready: ${missing} (preflight budget exhausted)` };
   }
-  const started = await deps.start(cwd, preflight.startCommand, startTimeout);
-  if (started.timedOut) {
-    return {
-      ok: false,
-      reason: `Docker stack is not ready: \`${preflight.startCommand}\` timed out after ${Math.round(preflight.readinessTimeoutMs / 1000)}s`,
-    };
-  }
+  const timedOutReason = () => ({
+    ok: false,
+    reason: `Docker stack is not ready: \`${preflight.startCommand}\` timed out after ${Math.round(preflight.readinessTimeoutMs / 1000)}s`,
+  });
+  let startedAt = deps.now();
+  let started = await deps.start(cwd, preflight.startCommand, startTimeout);
+  if (started.timedOut) return timedOutReason();
 
   // The start command may return before healthchecks converge: its exit code is not
   // enough, so the probe is authoritative. A non-zero code is not fatal if the
-  // services are healthy afterward.
+  // services are healthy afterward. A failed start with services still not ready is
+  // retried, since the failure may be transient (e.g. a Docker network error).
   let last = await check();
   while ((!last.reachable || last.unready.length > 0) && deps.now() < deadline) {
     await deps.wait(POLL_INTERVAL_MS);
+    if (started.status !== 0 && deps.now() - startedAt >= RESTART_INTERVAL_MS && deps.now() < deadline) {
+      log(`\`${preflight.startCommand}\` returned ${started.status}; retrying…`);
+      startedAt = deps.now();
+      started = await deps.start(cwd, preflight.startCommand, Math.max(deadline - deps.now(), 1));
+      if (started.timedOut) return timedOutReason();
+    }
     last = await check();
   }
 
