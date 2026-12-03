@@ -27,6 +27,7 @@ import { acquireRunnerLock, releaseRunnerLock } from "./runlock.js";
 /** Number of raw output lines shown when setup fails. */
 const SETUP_FAILURE_TAIL = 20;
 const GIT_ASYNC_TIMEOUT_MS = 120_000;
+const FETCH_BASE_TIMEOUT_MS = 30_000;
 const INIT_ASYNC_TIMEOUT_MS = 120_000;
 const SETUP_ASYNC_TIMEOUT_MS = 900_000;
 // Dependency installs and a database reset run here, which outlast a setup hook.
@@ -84,6 +85,8 @@ export type WorktreeMode = "light" | "full";
 
 export interface WorktreeSetupResult {
   reused: boolean;
+  /** Ref the new scaffold branch started from; null when the worktree or its branch already existed. */
+  base: string | null;
   warnings: string[];
 }
 
@@ -140,18 +143,74 @@ async function gitAsync(mainRepo: string, args: string[]): Promise<{ ok: boolean
   return { ok: r.status === 0, output: `${r.stdout}${r.stderr}`.trim() };
 }
 
-async function ensureWorktreeAsync(spec: WorktreeSpec, baseBranch: string): Promise<{ reused: boolean }> {
-  if (await isRegisteredWorktreeAsync(spec.mainRepo, spec.path)) return { reused: true };
+/** Remote-tracking counterpart of a local base branch: its upstream, else origin. */
+async function remoteBaseAsync(
+  mainRepo: string,
+  baseBranch: string,
+): Promise<{ remote: string; branch: string; ref: string } | null> {
+  if (!(await branchExistsAsync(mainRepo, baseBranch))) return null;
+  const remote = await gitAsync(mainRepo, ["config", `branch.${baseBranch}.remote`]);
+  const merge = await gitAsync(mainRepo, ["config", `branch.${baseBranch}.merge`]);
+  if (remote.ok && remote.output !== "." && merge.ok && merge.output.startsWith("refs/heads/")) {
+    const branch = merge.output.slice("refs/heads/".length);
+    return { remote: remote.output, branch, ref: `${remote.output}/${branch}` };
+  }
+  if (!(await gitAsync(mainRepo, ["remote", "get-url", "origin"])).ok) return null;
+  return { remote: "origin", branch: baseBranch, ref: `origin/${baseBranch}` };
+}
+
+async function isAncestorAsync(mainRepo: string, ancestor: string, descendant: string): Promise<boolean> {
+  return (await gitAsync(mainRepo, ["merge-base", "--is-ancestor", ancestor, descendant])).ok;
+}
+
+/** Start point of a new scaffold branch. A local base that is only behind its
+ *  remote would start the run from stale code, so the remote ref wins; a local
+ *  base with its own commits is kept, with a warning. No remote or a failed
+ *  fetch leaves the local base. */
+async function resolveBaseAsync(mainRepo: string, baseBranch: string, warnings: string[]): Promise<string> {
+  const remoteBase = await remoteBaseAsync(mainRepo, baseBranch);
+  if (!remoteBase) return baseBranch;
+  const { remote, branch, ref } = remoteBase;
+  const fetched = await runSupervisedCommand("git", ["fetch", "--quiet", remote, branch], {
+    cwd: mainRepo,
+    timeoutMs: FETCH_BASE_TIMEOUT_MS,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  if (fetched.status !== 0) return baseBranch;
+  if (!(await gitAsync(mainRepo, ["rev-parse", "--verify", "--quiet", `refs/remotes/${ref}`])).ok) return baseBranch;
+  if (await isAncestorAsync(mainRepo, ref, baseBranch)) {
+    if (!(await isAncestorAsync(mainRepo, baseBranch, ref))) {
+      warnings.push(`local ${baseBranch} is ahead of ${ref}; the worktree starts from the local ${baseBranch}`);
+    }
+    return baseBranch;
+  }
+  if (await isAncestorAsync(mainRepo, baseBranch, ref)) return ref;
+  warnings.push(
+    `local ${baseBranch} has diverged from ${ref}; the worktree starts from the local ${baseBranch}, without the commits only ${ref} has`,
+  );
+  return baseBranch;
+}
+
+async function ensureWorktreeAsync(
+  spec: WorktreeSpec,
+  baseBranch: string,
+  warnings: string[],
+): Promise<{ reused: boolean; base: string | null }> {
+  if (await isRegisteredWorktreeAsync(spec.mainRepo, spec.path)) return { reused: true, base: null };
   if (existsSync(spec.path)) {
     throw new Error(`directory exists but is not a worktree for this repository: ${spec.path}`);
   }
   mkdirSync(dirname(spec.path), { recursive: true });
-  const args = (await branchExistsAsync(spec.mainRepo, spec.branch))
-    ? ["worktree", "add", spec.path, spec.branch]
-    : ["worktree", "add", "-b", spec.branch, spec.path, baseBranch];
+  const base = (await branchExistsAsync(spec.mainRepo, spec.branch))
+    ? null
+    : await resolveBaseAsync(spec.mainRepo, baseBranch, warnings);
+  const args =
+    base === null
+      ? ["worktree", "add", spec.path, spec.branch]
+      : ["worktree", "add", "-b", spec.branch, spec.path, base];
   const r = await gitAsync(spec.mainRepo, args);
   if (!r.ok) throw new Error(`git ${args.join(" ")}: ${r.output}`);
-  return { reused: false };
+  return { reused: false, base };
 }
 
 /** Resolve a project hook from the worktree, then the main clone.
@@ -418,12 +477,12 @@ export async function runStopHookAsync(spec: WorktreeSpec, scope?: ProcessScope)
 export async function setupWorktreeAsync(spec: WorktreeSpec, opts: WorktreeSetupOptions): Promise<WorktreeSetupResult> {
   const warnings: string[] = [];
   const mode = opts.mode ?? "full";
-  const { reused } = await ensureWorktreeAsync(spec, opts.baseBranch);
+  const { reused, base } = await ensureWorktreeAsync(spec, opts.baseBranch, warnings);
   if (mode === "full") await runInitScriptAsync(spec, warnings);
   provisionLocalFiles(spec, opts.ticketDir, opts.specPath);
   if ((opts.stack ?? "auto") === "auto") await runSetupScriptAsync(spec, mode);
   unshareRunDir(spec.path);
-  return { reused, warnings };
+  return { reused, base, warnings };
 }
 
 export interface WorktreeRemovalResult {
