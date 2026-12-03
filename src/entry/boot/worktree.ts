@@ -76,7 +76,7 @@ export async function bootstrapWorktree(
       log(
         setup.reused
           ? `↻ Reusing worktree: ${spec.path}`
-          : `✓ Created worktree: ${spec.path} (branch ${spec.branch}, base ${wtBase}, mode ${mainCfg.worktreeMode})`,
+          : `✓ Created worktree: ${spec.path} (branch ${spec.branch}, ${setup.base === null ? "existing branch" : `base ${setup.base}`}, mode ${mainCfg.worktreeMode})`,
       );
       for (const w of setup.warnings) log.warn(`  ${w}`);
     } catch (e) {

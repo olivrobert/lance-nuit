@@ -443,8 +443,75 @@ test("setupWorktreeAsync: existing wt/ branch (deleted worktree) → reattached 
   const spec2 = freshSpec(repo); // new root, same wt/proj-9 branch
   const res = await setupWorktreeAsync(spec2, setupOpts());
   expect(res.reused).toBe(false);
+  expect(res.base).toBe(null);
   const branch = spawnSync("git", ["branch", "--show-current"], { cwd: spec2.path, encoding: "utf-8" });
   expect(branch.stdout.trim()).toBe("wt/proj-9");
+});
+
+/** `gitRepo()` pushed to a bare origin, then origin/main moved by another clone
+ *  that adds `remote.txt`; the local main is not fetched, so it is behind. */
+function repoBehindOrigin(): { repo: string; git: (...args: string[]) => string } {
+  const repo = gitRepo();
+  const origin = mkdtempSync(join(tmpdir(), "wt-origin-"));
+  const other = mkdtempSync(join(tmpdir(), "wt-other-"));
+  const run = (cwd: string, ...args: string[]) =>
+    spawnSync("git", ["-c", "user.email=t@t.t", "-c", "user.name=t", ...args], {
+      cwd,
+      encoding: "utf-8",
+    }).stdout.trim();
+  run(origin, "init", "-q", "--bare");
+  run(repo, "remote", "add", "origin", origin);
+  run(repo, "push", "-q", "origin", "main");
+  run(other, "clone", "-q", "-b", "main", origin, ".");
+  writeFileSync(join(other, "remote.txt"), "r\n");
+  run(other, "add", ".");
+  run(other, "commit", "-qm", "remote");
+  run(other, "push", "-q", "origin", "main");
+  return { repo, git: (...args) => run(repo, ...args) };
+}
+
+const headOf = (path: string) =>
+  spawnSync("git", ["rev-parse", "HEAD"], { cwd: path, encoding: "utf-8" }).stdout.trim();
+
+test("setupWorktreeAsync: local base only behind its remote → fetched, starts from origin/<base>", async () => {
+  const { repo, git } = repoBehindOrigin();
+  const spec = freshSpec(repo);
+  const res = await setupWorktreeAsync(spec, setupOpts());
+  expect(res.base).toBe("origin/main");
+  expect(res.warnings).toEqual([]);
+  expect(existsSync(join(spec.path, "remote.txt"))).toBe(true);
+  expect(headOf(spec.path)).toBe(git("rev-parse", "origin/main"));
+});
+
+test("setupWorktreeAsync: local base ahead of its remote → local base kept, warning", async () => {
+  const { repo, git } = repoBehindOrigin();
+  git("pull", "-q", "--ff-only", "origin", "main");
+  git("commit", "-q", "--allow-empty", "-m", "local");
+  const spec = freshSpec(repo);
+  const res = await setupWorktreeAsync(spec, setupOpts());
+  expect(res.base).toBe("main");
+  expect(res.warnings.join("\n")).toMatch(/local main is ahead of origin\/main/);
+  expect(headOf(spec.path)).toBe(git("rev-parse", "main"));
+});
+
+test("setupWorktreeAsync: local base diverged from its remote → local base kept, warning", async () => {
+  const { repo, git } = repoBehindOrigin();
+  git("commit", "-q", "--allow-empty", "-m", "local");
+  const spec = freshSpec(repo);
+  const res = await setupWorktreeAsync(spec, setupOpts());
+  expect(res.base).toBe("main");
+  expect(res.warnings.join("\n")).toMatch(/local main has diverged from origin\/main/);
+  expect(headOf(spec.path)).toBe(git("rev-parse", "main"));
+});
+
+test("setupWorktreeAsync: unreachable remote or none → local base, no warning", async () => {
+  const { repo, git } = repoBehindOrigin();
+  git("remote", "set-url", "origin", join(tmpdir(), "wt-missing-origin"));
+  const res = await setupWorktreeAsync(freshSpec(repo), setupOpts());
+  expect(res.base).toBe("main");
+  expect(res.warnings).toEqual([]);
+  const res2 = await setupWorktreeAsync(freshSpec(gitRepo()), setupOpts());
+  expect(res2.base).toBe("main");
 });
 
 /** A repo whose kit ignores its run state, as `lancenuit types install` generates it. */
