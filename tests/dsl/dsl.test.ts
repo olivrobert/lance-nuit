@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { workItemDeliveryStep } from "../../src/definition/builtin-steps/lib/work-item-steps.js";
@@ -81,6 +81,39 @@ test("forEachWorkItem preserves prerequisites before the source and configures l
   const allowedContext = buildPipelineContext({ cwd: allowedCwd, ticket: "PROJ-1", workItem: gateway });
   await allowed.steps[0]!.action!(allowedContext);
   expect(existsSync(join(allowedContext.paths.artifactsDir!, "ticket.md"))).toBe(true);
+});
+
+test("forEachWorkItem refuses a Jira ticket without description unless load allows it", async () => {
+  const withoutDescription = [{ ref: "PROJ-1", title: "Title", description: "" }];
+  const jira = createFakeWorkItemGateway({ provider: "jira", items: withoutDescription });
+  const loop = (load?: { allowEmptyDescription: boolean }) =>
+    pipeline("loop-empty-description")
+      .forEachWorkItem({ queue: "featureTodo", ...(load ? { load } : {}), do: [] })
+      .build().steps[0]!;
+
+  const refusedContext = buildPipelineContext({
+    cwd: mkdtempSync(join(tmpdir(), "work-item-empty-refused-")),
+    ticket: "PROJ-1",
+    workItem: jira,
+  });
+  await expect(loop().action!(refusedContext)).rejects.toThrow(/PROJ-1 has no usable description in jira/);
+  expect(existsSync(join(refusedContext.paths.artifactsDir!, "ticket.md"))).toBe(false);
+
+  const allowedContext = buildPipelineContext({
+    cwd: mkdtempSync(join(tmpdir(), "work-item-empty-allowed-")),
+    ticket: "PROJ-1",
+    workItem: jira,
+  });
+  await loop({ allowEmptyDescription: true }).action!(allowedContext);
+  expect(readFileSync(join(allowedContext.paths.artifactsDir!, "ticket.md"), "utf-8").trim()).toBe("# Title");
+
+  const githubContext = buildPipelineContext({
+    cwd: mkdtempSync(join(tmpdir(), "work-item-empty-github-")),
+    ticket: "PROJ-1",
+    workItem: createFakeWorkItemGateway({ provider: "github", items: withoutDescription }),
+  });
+  await loop().action!(githubContext);
+  expect(existsSync(join(githubContext.paths.artifactsDir!, "ticket.md"))).toBe(true);
 });
 
 test("forEachWorkItem links work-item steps to its source", () => {
@@ -241,6 +274,13 @@ test("invalid entries and mixed topologies are guarded at runtime", () => {
   expect(() =>
     (pipeline("bad-closed") as any).forEachWorkItem({ queue: "featureTodo", load: { allowClosed: "yes" }, do: [] }),
   ).toThrow(/allowClosed must be a boolean/);
+  expect(() =>
+    (pipeline("bad-empty") as any).forEachWorkItem({
+      queue: "featureTodo",
+      load: { allowEmptyDescription: "yes" },
+      do: [],
+    }),
+  ).toThrow(/allowEmptyDescription must be a boolean/);
 
   const mixed = pipeline("mixed");
   (mixed as any).add(step("one"));

@@ -349,6 +349,7 @@ export interface ForEachWorkItemOptions {
     before?: readonly PipelineEntry[];
     load?: {
         allowClosed?: boolean;
+        allowEmptyDescription?: boolean;
         retries?: number;
     };
     do: readonly PipelineEntry[];

@@ -65,6 +65,13 @@ export function createInternalWorkItemSourceStep(opts: InternalWorkItemSourceOpt
           `${id}: ticket ${ticket} is already closed in ${ctx.workItem.provider} — run rejected (nothing to develop on a closed ticket; reopen it or create a new one)`,
         );
       }
+      // Jira alone refuses an empty description by default: its pipelines read ticket.md as the spec,
+      // while a GitHub issue body has always been optional.
+      if (!item.description && ctx.workItem.provider === "jira" && !opts.allowEmptyDescription) {
+        throw new Error(
+          `${id}: ticket ${ticket} has no usable description in ${ctx.workItem.provider} — run rejected (set load.allowEmptyDescription to run on the title alone)`,
+        );
+      }
       const baseUrl = ctx.config.workItem.baseUrl?.replace(/\/+$/, "");
       const dir = opts.dir(ctx);
       mkdirSync(dir, { recursive: true });

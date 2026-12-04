@@ -222,9 +222,9 @@ describe("jira gateway — reading a ticket", () => {
     expect(message).toContain("has no title");
   });
 
-  it("empty description → error (the next step depends on this spec)", async () => {
+  it("empty description → empty string (the source step owns the refusal)", async () => {
     const { gateway } = harness([{ key: "PROJ-24", description: null }]);
-    expect(await messageOf(gateway.fetch("PROJ-24"))).toContain("no usable description");
+    expect((await gateway.fetch("PROJ-24")).description).toBe("");
   });
 });
 

@@ -308,7 +308,11 @@ Delivery moves (`done`/`escalate` labels, review state) are unchanged. `dir` is 
 falls back to `context.paths.artifactsDir` at execution time. `before` entries are
 replayed for each ticket before loading it (capability preflight, for example).
 Closed tickets are rejected by default; `load: { allowClosed: true, retries: 1 }`
-explicitly allows them and/or retries a transiently failed read.
+explicitly allows them and/or retries a transiently failed read. A Jira ticket
+without description is rejected too, since a pipeline that reads `ticket.md` as
+its spec has nothing to work from; `load: { allowEmptyDescription: true }` lets
+it through for a pipeline that only needs `ctx.ticket`, and writes `ticket.md`
+with the title alone. A GitHub issue with an empty body is always accepted.
 
 ## Pipeline composition
 
