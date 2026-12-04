@@ -215,7 +215,7 @@ class PipelineBuilder<Mode extends PipelineBuilderMode> {
 }
 
 interface NormalizedForEachWorkItemOptions extends ForEachWorkItemOptions {
-  load: { allowClosed: boolean; retries: number };
+  load: { allowClosed: boolean; allowEmptyDescription: boolean; retries: number };
 }
 
 function normalizeForEachWorkItemOptions(
@@ -240,10 +240,19 @@ function normalizeForEachWorkItemOptions(
     throw new Error(`Pipeline "${pipelineName}": forEachWorkItem().load must be an object`);
   if (options.load?.allowClosed !== undefined && typeof options.load.allowClosed !== "boolean")
     throw new Error(`Pipeline "${pipelineName}": forEachWorkItem().load.allowClosed must be a boolean`);
+  if (options.load?.allowEmptyDescription !== undefined && typeof options.load.allowEmptyDescription !== "boolean")
+    throw new Error(`Pipeline "${pipelineName}": forEachWorkItem().load.allowEmptyDescription must be a boolean`);
   const retries = options.load?.retries ?? 0;
   if (!Number.isInteger(retries) || retries < 0)
     throw new Error(`Pipeline "${pipelineName}": forEachWorkItem().load.retries must be a non-negative integer`);
-  return { ...options, load: { allowClosed: options.load?.allowClosed ?? false, retries } };
+  return {
+    ...options,
+    load: {
+      allowClosed: options.load?.allowClosed ?? false,
+      allowEmptyDescription: options.load?.allowEmptyDescription ?? false,
+      retries,
+    },
+  };
 }
 
 function materializeWorkItemLoop(options: NormalizedForEachWorkItemOptions, pipelineName: string): StepBuilder[] {
@@ -254,6 +263,7 @@ function materializeWorkItemLoop(options: NormalizedForEachWorkItemOptions, pipe
     scan: options.scan,
     dir: (ctx) => resolveWorkItemDir(ctx, options.dir),
     refuseClosed: !options.load.allowClosed,
+    allowEmptyDescription: options.load.allowEmptyDescription,
   });
   if (options.load.retries > 0) source.onFail({ retries: options.load.retries });
   return [...before, source, ...body];

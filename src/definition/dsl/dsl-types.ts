@@ -191,7 +191,7 @@ export interface ForEachWorkItemOptions {
   maxCostPerWorkItemUsd?: number;
   dir?: string;
   before?: readonly PipelineEntry[];
-  load?: { allowClosed?: boolean; retries?: number };
+  load?: { allowClosed?: boolean; allowEmptyDescription?: boolean; retries?: number };
   do: readonly PipelineEntry[];
 }
 
@@ -233,6 +233,7 @@ export interface InternalWorkItemSourceOptions {
   name?: string;
   dir: (ctx: PipelineContext) => string;
   refuseClosed?: boolean;
+  allowEmptyDescription?: boolean;
   scan?: WorkItemScanDefinition;
   queue: WorkQueue;
 }

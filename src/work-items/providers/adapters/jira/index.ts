@@ -135,7 +135,6 @@ export function createJiraWorkItemGateway(opts: JiraGatewayOptions): WorkItemGat
       if (!title)
         throw new Error(`${PROVIDER}: ticket ${ref} has no title — unexpected payload or inaccessible ticket.`);
       const description = await describe(fields.description);
-      if (!description) throw new Error(`${PROVIDER}: ticket ${ref} has no usable description.`);
       const comments = humanComments(commentBodies(fields));
       return { ref, title, description, closed: isDoneStatus(fields), comments };
     },
