@@ -327,6 +327,48 @@ test("runWithAgent: a fix pass keeps the cause the backend reported", async () =
   expect(prefixed.failCause).toBe("blocked");
 });
 
+test("runWithAgent: a repair given captured fields asks for them in JSON and returns the structured output", async () => {
+  const id = `${backendId}-fix-capture`;
+  const seen: AgentRequest[] = [];
+  const fixRegistry = new AgentBackendRegistry();
+  fixRegistry.register({
+    id,
+    capabilities,
+    create: () => ({
+      id,
+      capabilities,
+      async run(request) {
+        seen.push(request);
+        return {
+          provider: id,
+          output: "",
+          ok: true,
+          stats: { duration_ms: 1 },
+          ...(request.outputFormat === "json" ? { structuredOutput: { success: true, commit: "feat: x" } } : {}),
+        };
+      },
+    }),
+  });
+
+  const captured = await runWithAgent(
+    "fix prompt",
+    { id },
+    undefined,
+    { registry: fixRegistry },
+    {
+      commit: { type: "string" },
+    },
+  );
+  expect(seen[0]).toMatchObject({ intent: "fix", outputFormat: "json", outputFields: { commit: { type: "string" } } });
+  expect(captured.structuredOutput).toEqual({ success: true, commit: "feat: x" });
+
+  // Without captured fields the repair stays a text pass with no verdict contract.
+  const plain = await runWithAgent("fix prompt", { id }, undefined, { registry: fixRegistry });
+  expect(seen[1]).toMatchObject({ intent: "fix", outputFormat: "text" });
+  expect("outputFields" in seen[1]!).toBe(false);
+  expect("structuredOutput" in plain).toBe(false);
+});
+
 test("runners: normalization keeps the result identical when there is nothing to add", () => {
   const result: AgentResult = {
     provider: blockedBackendId,

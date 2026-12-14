@@ -80,6 +80,7 @@ function fakeDeps(results: Array<Partial<StepResult>> = []): {
         costUnaccounted: r.costUnaccounted,
         failReason: r.failReason,
         failCause: r.failCause,
+        structuredOutput: r.structuredOutput,
       };
     },
     extractErrors: async () => ({ hasErrors: false, errors: "" }),
@@ -1565,6 +1566,111 @@ test("lock: an output its parser refuses after a resumed repair is not restamped
   const again = fakeDeps([{ output: '{"success":true}' }, { ok: true }]);
   await executeRunSteps(makeRun(steps()), { resuming: false }, again.deps, ctx);
   expect(again.calls.ids).toContain("implement");
+});
+
+const notesArtifact = textArtifact("notes.md");
+const SUMMARY_SCHEMA = {
+  type: "object",
+  properties: { summary: { type: "string" } },
+  required: ["summary"],
+  additionalProperties: false,
+} as const;
+
+/** `implement` captures the summary and writes notes in a resumable session;
+ *  `check` fails once, and its repair resumes that session, rewrites the notes and
+ *  returns `fixOutput` as its structured output. */
+async function repairCapturedInResumedSession(fixOutput: unknown): Promise<{
+  ctx: PipelineContext;
+  values: Map<string, string>;
+  steps: () => RunStep[];
+  asked: unknown[];
+  warnings: string[];
+}> {
+  const { values, ctx } = artifactContext();
+  const steps = (): RunStep[] => [
+    makeRunStep({
+      id: "implement",
+      name: "implement",
+      command: "implement",
+      runner: "agent",
+      backend: { id: "codex" },
+      output_format: "json",
+      captures: [{ field: "summary", artifact: summaryArtifact, schema: SUMMARY_SCHEMA, text: false }],
+      outputs: [summaryArtifact, notesArtifact],
+    }),
+    bashStep("check", "test", {
+      sources: [summaryArtifact],
+      on_failure: { fix_prompt: "fix", resume_session: "implement", max_retries: 1 },
+    }),
+  ];
+  const { deps } = fakeDeps([
+    {
+      output: '{"success":true}',
+      session: { provider: "codex", id: "thread-1", resumable: true },
+      structuredOutput: { success: true, summary: { summary: "v1" } },
+    },
+    { ok: false },
+    { ok: true },
+  ]);
+  const asked: unknown[] = [];
+  deps.runWithAgent = async (_prompt, _spec, _options, _budget, outputFields) => {
+    asked.push(outputFields);
+    values.set("notes.md", "notes v2");
+    return {
+      ok: true,
+      stats: { duration_ms: 1, provider: "codex" },
+      session: { provider: "codex", id: "thread-2", resumable: true },
+      ...(fixOutput !== undefined ? { structuredOutput: fixOutput } : {}),
+    };
+  };
+  const warnings: string[] = [];
+  deps.output = {
+    emit: (event) => {
+      if (event.type === "runner.message" && event.level === "warn") warnings.push(event.message);
+    },
+  };
+  const written = { implement: [["notes.md", "notes v1"]] as [string, string][] };
+  await executeRunSteps(makeRun(steps()), { resuming: false }, writing(deps, values, written), ctx);
+  return { ctx, values, steps, asked, warnings };
+}
+
+test("lock: a repair resuming a capturing producer's session is asked for its captures, writes them, then restamps", async () => {
+  const { ctx, values, steps, asked } = await repairCapturedInResumedSession({
+    success: true,
+    summary: { summary: "v2" },
+  });
+
+  expect(asked).toEqual([{ summary: SUMMARY_SCHEMA }]);
+  expect(JSON.parse(values.get("summary.json")!)).toEqual({ summary: "v2" });
+  expect(lockOf(ctx).steps.implement?.outputs).toEqual({
+    "artifacts/summary.json": sha256Text(values.get("summary.json")!),
+    "artifacts/notes.md": sha256Text("notes v2"),
+  });
+  const again = fakeDeps();
+  await executeRunSteps(makeRun(steps()), { resuming: true }, again.deps, ctx);
+  expect(again.calls.ids).not.toContain("implement");
+});
+
+test("lock: a capture absent or refused after a resumed repair is not written nor restamped, so the producer runs again", async () => {
+  for (const fixOutput of [undefined, { success: true, summary: { summary: 2 } }]) {
+    const { ctx, values, steps, warnings } = await repairCapturedInResumedSession(fixOutput);
+    const v1 = values.get("summary.json")!;
+
+    expect(JSON.parse(v1)).toEqual({ summary: "v1" });
+    expect(lockOf(ctx).steps.implement?.outputs).toEqual({
+      "artifacts/summary.json": sha256Text(v1),
+      "artifacts/notes.md": sha256Text("notes v1"),
+    });
+    expect(warnings.some((warning) => warning.includes("implement — captures not refreshed by the resumed fix"))).toBe(
+      true,
+    );
+    const again = fakeDeps([
+      { output: '{"success":true}', structuredOutput: { success: true, summary: { summary: "v3" } } },
+      { ok: true },
+    ]);
+    await executeRunSteps(makeRun(steps()), { resuming: false }, again.deps, ctx);
+    expect(again.calls.ids).toContain("implement");
+  }
 });
 
 test("lock: a stamp's output hash is the artifactSha256 an approval records on the same bytes (L13)", async () => {

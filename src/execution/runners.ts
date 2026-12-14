@@ -268,11 +268,16 @@ export function outputFieldsOf(def: Pick<PipelineStep, "captures">): AgentReques
   return Object.fromEntries(def.captures.map((capture) => [capture.field, capture.schema]));
 }
 
+/** A repair pass. `outputFields` are the captures of the step whose session it
+ *  resumes: that session has a structured-output contract, so the repair answers
+ *  in JSON with those fields and the caller writes them. Without them the repair
+ *  answers in text and has no verdict contract. */
 export async function runWithAgent(
   prompt: string,
   spec: BackendSpec,
   options: unknown,
   budget: AgentRunBudget,
+  outputFields?: AgentRequest["outputFields"],
 ): Promise<{
   ok: boolean;
   stats: AttemptStats;
@@ -281,15 +286,18 @@ export async function runWithAgent(
   failCause?: StepFailCause;
   budgetExceeded?: boolean;
   costUnaccounted?: boolean;
+  /** The verdict object, captured fields included, when `outputFields` was given. */
+  structuredOutput?: unknown;
 }> {
   const result = await invokeBackendWithBudget(prompt, spec, options, budget, {
     intent: "fix",
-    outputFormat: "text",
+    ...(outputFields ? { outputFormat: "json", outputFields } : { outputFormat: "text" }),
   });
   return {
     ok: result.ok,
     stats: result.stats,
     ...(result.session ? { session: result.session } : {}),
+    ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
     ...(result.failReason ? { failReason: result.failReason } : {}),
     ...(result.failCause ? { failCause: result.failCause } : {}),
     // A repair pass spends like a step: both cost stops must reach the ledger

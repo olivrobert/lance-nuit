@@ -14,6 +14,7 @@ import { appendFileSync } from "node:fs";
 import type {
   AgentBackend,
   AgentBackendRegistry,
+  AgentRequest,
   AgentSession,
   ArtifactScope,
   AttemptStats,
@@ -415,6 +416,9 @@ export interface RunFixAttemptOptions extends AttemptOptionsBase {
   backendSpec: BackendSpec;
   agentOptions?: unknown;
   spawn?: SpawnOptions;
+  /** Captured fields the repair returns, when it resumes the session of a step
+   *  that captures them; absent, the repair answers in text. */
+  outputFields?: AgentRequest["outputFields"];
   /** Registry the fix spawn runs on; it travels with the run, never resolved here. */
   registry: AgentBackendRegistry;
 }
@@ -436,15 +440,21 @@ export async function runFixAttempt(
     budget: options.budget,
     spawn: options.spawn,
     invoke: (ctx) =>
-      options.fixWithAgent(ctx.command, options.backendSpec, options.agentOptions, {
-        ...options.spawn,
-        stepLogPath: ctx.stepLogPath,
-        budgetRemaining: ctx.budgetRemaining,
-        strictCostAccounting: strictCostAccountingFor(ctx.run.max_cost_usd, ctx.budget.allowUnmetered),
-        onLiveCost: liveCostSink(ctx),
-        stepId: step.id,
-        registry: options.registry,
-      }),
+      options.fixWithAgent(
+        ctx.command,
+        options.backendSpec,
+        options.agentOptions,
+        {
+          ...options.spawn,
+          stepLogPath: ctx.stepLogPath,
+          budgetRemaining: ctx.budgetRemaining,
+          strictCostAccounting: strictCostAccountingFor(ctx.run.max_cost_usd, ctx.budget.allowUnmetered),
+          onLiveCost: liveCostSink(ctx),
+          stepId: step.id,
+          registry: options.registry,
+        },
+        options.outputFields,
+      ),
   });
 }
 
