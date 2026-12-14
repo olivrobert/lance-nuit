@@ -126,6 +126,19 @@ target's session, so a later gate resuming the same step continues the repaired
 conversation rather than the pre-fix one. The scope is the current run only: a
 nested pipeline cannot resume a session of its parent.
 
+When the target declares [`capture`](dsl.md#captured-outputs), the resumed
+repair is asked for the same fields as the target's own attempts, through the
+same channel (Claude `--json-schema`, Codex `--output-schema`, the opencode
+verdict block). It therefore answers with a verdict object, and its success
+requires `success: true` like a step's. Once it succeeds, the runner writes
+each captured artifact from that object, then
+[restamps the target](dsl.md#input-freshness). A capture absent from the object,
+or refused by its artifact, writes none of them: the captured artifacts keep the
+target's last pass, its stamp is left as it was, the object is appended to the
+step log under `--- capture refused: <reason> ---`, and the run warns
+`T — captures not refreshed by the resumed fix, not restamped: <reason>`. A
+repair that falls back to a fresh session is not asked for the captures.
+
 Loading rules, each refused with a `step "X": resumeSession "T": …` error:
 
 - `no step with this id`: `T` is not declared in the pipeline;

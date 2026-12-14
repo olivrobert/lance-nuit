@@ -539,9 +539,13 @@ The rules:
   replays the step once, and an output edited by hand makes its producer run
   again and rewrite it. A repair that resumes the producer's session
   (`onFail: { resumeSession }`) and succeeds counts as a pass of the producer
-  for its outputs: when the producer has a stamp and its inputs have not moved,
+  for its outputs: its captures, which the repair is asked for, are written
+  first; then, when the producer has a stamp and its inputs have not moved,
   the output hashes in that stamp are updated, provided every output still
-  exists and passes its parser; otherwise the producer runs again.
+  exists and passes its parser; otherwise the producer runs again. A capture
+  the repair did not return, or that its artifact refuses, is not written and
+  leaves the stamp as it was: the restamp would vouch for the pre-repair
+  artifact as the producer's fresh output.
 - **Why it is stale.** The first of the rules above that the stamp fails, in
   that order, is the reason: `its declared inputs changed`, `its declared outputs changed`,
   `source "<name>" cannot be read`, `source "<name>" could not be read when it
@@ -962,6 +966,11 @@ difference:
 | codex    | Added to the `--output-schema` file, next to `success`/`reason`/`blocked` |
 | claude   | Added to `--json-schema`; in `RUNNER_VERDICT_MODE=text`, named in the text instruction |
 | opencode | Named, with its schema, in the prompt-injected verdict instruction, and read back from the ```` ```json:verdict ```` block |
+
+A repair resuming the step's session (`onFail: { resumeSession }` on a later
+step) is asked for the same fields and rewrites the captured artifacts from its
+answer before the step is restamped; see
+[Resume an earlier step's session](failures-retries-escalation.md#resume-an-earlier-steps-session).
 
 Without `capture`, the verdict schema and instruction are exactly what they always
 were. Both modes coexist on one step: a skill can write `spec.md` through `output`
